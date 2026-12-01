@@ -1,0 +1,67 @@
+import * as pdfjsLib from "pdfjs-dist";
+import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
+import type { LoadedPdf } from "../types/pdf";
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+
+const PDF_SIGNATURE = [0x25, 0x50, 0x44, 0x46, 0x2d];
+const THUMBNAIL_WIDTH = 400;
+
+export async function isPdfFile(file: File): Promise<boolean> {
+  const hasPdfTypeOrExtension =
+    file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf");
+
+  if (!hasPdfTypeOrExtension) {
+    return false;
+  }
+
+  if (file.size < PDF_SIGNATURE.length) {
+    return false;
+  }
+
+  const header = new Uint8Array(
+    await file.slice(0, PDF_SIGNATURE.length).arrayBuffer()
+  );
+
+  return PDF_SIGNATURE.every((byte, index) => header[index] === byte);
+}
+
+export async function loadPdfDocument(
+  file: File
+): Promise<pdfjsLib.PDFDocumentLoadingTask> {
+  const data = new Uint8Array(await file.arrayBuffer());
+  return pdfjsLib.getDocument({ data });
+}
+
+export async function createLoadedPdf(file: File): Promise<LoadedPdf> {
+  const loadingTask = await loadPdfDocument(file);
+
+  try {
+    const pdf = await loadingTask.promise;
+    const page = await pdf.getPage(1);
+    const baseViewport = page.getViewport({ scale: 1 });
+    const scale = THUMBNAIL_WIDTH / baseViewport.width;
+    const viewport = page.getViewport({ scale });
+
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.floor(viewport.width));
+    canvas.height = Math.max(1, Math.floor(viewport.height));
+
+    const canvasContext = canvas.getContext("2d");
+    if (!canvasContext) {
+      throw new Error("Could not create canvas 2D context");
+    }
+
+    await page.render({ canvasContext, viewport, canvas }).promise;
+
+    return {
+      id: crypto.randomUUID(),
+      file,
+      name: file.name,
+      pageCount: pdf.numPages,
+      thumbnailUrl: canvas.toDataURL("image/png"),
+    };
+  } finally {
+    await loadingTask.destroy();
+  }
+}

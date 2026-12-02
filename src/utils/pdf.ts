@@ -1,3 +1,4 @@
+import { PDFDocument } from "@cantoo/pdf-lib";
 import * as pdfjsLib from "pdfjs-dist";
 import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 import type { LoadedPdf } from "../types/pdf";
@@ -31,6 +32,30 @@ export async function loadPdfDocument(
 ): Promise<pdfjsLib.PDFDocumentLoadingTask> {
   const data = new Uint8Array(await file.arrayBuffer());
   return pdfjsLib.getDocument({ data });
+}
+
+export async function createEmptyPdfFile(name: string): Promise<File> {
+  const pdfDoc = await PDFDocument.create();
+  pdfDoc.addPage([612, 792]);
+  const bytes = await pdfDoc.save();
+
+  return new File([new Uint8Array(bytes)], name, {
+    type: "application/pdf",
+  });
+}
+
+export async function appendBlankPageToPdf(
+  file: File,
+  width: number,
+  height: number
+): Promise<File> {
+  const pdfDoc = await PDFDocument.load(await file.arrayBuffer());
+  pdfDoc.addPage([width, height]);
+  const bytes = await pdfDoc.save();
+
+  return new File([new Uint8Array(bytes)], file.name, {
+    type: "application/pdf",
+  });
 }
 
 export async function createLoadedPdf(file: File): Promise<LoadedPdf> {

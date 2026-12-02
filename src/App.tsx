@@ -9,8 +9,14 @@ import {
 import { DropOverlay } from "./components/DropOverlay";
 import { PdfSidebar } from "./components/PdfSidebar";
 import { PdfViewer } from "./components/PdfViewer";
+import { ToolSidebar } from "./components/ToolSidebar";
 import type { LoadedPdf } from "./types/pdf";
-import { createLoadedPdf, isPdfFile } from "./utils/pdf";
+import {
+  appendBlankPageToPdf,
+  createEmptyPdfFile,
+  createLoadedPdf,
+  isPdfFile,
+} from "./utils/pdf";
 import "./App.css";
 
 const MIN_SIDEBAR_WIDTH = 110;
@@ -19,6 +25,19 @@ const DEFAULT_SIDEBAR_WIDTH = 200;
 
 function hasFiles(event: DragEvent): boolean {
   return Array.from(event.dataTransfer?.types ?? []).includes("Files");
+}
+
+function getNextUntitledName(existing: LoadedPdf[]): string {
+  const usedNames = new Set(existing.map((pdf) => pdf.name));
+  if (!usedNames.has("Untitled.pdf")) {
+    return "Untitled.pdf";
+  }
+
+  let index = 2;
+  while (usedNames.has(`Untitled ${index}.pdf`)) {
+    index += 1;
+  }
+  return `Untitled ${index}.pdf`;
 }
 
 function App() {
@@ -32,6 +51,18 @@ function App() {
   const dragDepthRef = useRef(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const resizeCleanupRef = useRef<(() => void) | null>(null);
+  const printCleanupRef = useRef<(() => void) | null>(null);
+  const pdfsRef = useRef<LoadedPdf[]>(pdfs);
+
+  useEffect(() => {
+    pdfsRef.current = pdfs;
+  }, [pdfs]);
+
+  useEffect(() => {
+    return () => {
+      printCleanupRef.current?.();
+    };
+  }, []);
 
   const handleFiles = useCallback(async (files: File[]) => {
     const validFiles: File[] = [];
@@ -187,6 +218,82 @@ function App() {
     [sidebarWidth]
   );
 
+  const handleCreateEmpty = useCallback(async () => {
+    const file = await createEmptyPdfFile(getNextUntitledName(pdfsRef.current));
+    setLoadingCount((count) => count + 1);
+    try {
+      const loaded = await createLoadedPdf(file);
+      setPdfs((prev) => [...prev, { ...loaded, initialFit: "page" }]);
+      setSelectedPdfId(loaded.id);
+    } finally {
+      setLoadingCount((count) => Math.max(0, count - 1));
+    }
+  }, []);
+
+  const handleAppendPage = useCallback(
+    async (pdfId: string, width: number, height: number) => {
+      const target = pdfsRef.current.find((item) => item.id === pdfId);
+      if (!target) {
+        return;
+      }
+
+      const updatedFile = await appendBlankPageToPdf(
+        target.file,
+        width,
+        height
+      );
+
+      setPdfs((prev) =>
+        prev.map((item) =>
+          item.id === pdfId
+            ? {
+                ...item,
+                file: updatedFile,
+                pageCount: item.pageCount + 1,
+              }
+            : item
+        )
+      );
+    },
+    []
+  );
+
+  const handleReplacePdfFile = useCallback(
+    async (pdfId: string, updatedFile: File, editedPageNumber?: number) => {
+      let nextThumbnailUrl: string | null = null;
+      if (editedPageNumber === undefined || editedPageNumber === 1) {
+        const refreshed = await createLoadedPdf(updatedFile);
+        nextThumbnailUrl = refreshed.thumbnailUrl;
+      }
+
+      setPdfs((prev) =>
+        prev.map((item) =>
+          item.id === pdfId
+            ? {
+                ...item,
+                file: updatedFile,
+                thumbnailUrl: nextThumbnailUrl ?? item.thumbnailUrl,
+              }
+            : item
+        )
+      );
+    },
+    []
+  );
+
+  const handleRenamePdf = useCallback((pdfId: string, rawName: string) => {
+    const trimmed = rawName.trim().replace(/\.pdf$/i, "").trim();
+    if (!trimmed) {
+      return;
+    }
+    const nextName = `${trimmed}.pdf`;
+    setPdfs((prev) =>
+      prev.map((item) =>
+        item.id === pdfId ? { ...item, name: nextName } : item
+      )
+    );
+  }, []);
+
   const handleRemove = useCallback((id: string) => {
     setPdfs((prev) => prev.filter((pdf) => pdf.id !== id));
     setSelectedPdfId((prev) => (prev === id ? null : prev));
@@ -206,6 +313,70 @@ function App() {
 
   const selectedPdf = pdfs.find((pdf) => pdf.id === selectedPdfId) ?? null;
 
+  const handleDownloadPdf = useCallback(() => {
+    if (!selectedPdf) {
+      return;
+    }
+
+    const url = URL.createObjectURL(selectedPdf.file);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = selectedPdf.name;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => {
+      URL.revokeObjectURL(url);
+    }, 1000);
+  }, [selectedPdf]);
+
+  const handlePrintPdf = useCallback(() => {
+    if (!selectedPdf) {
+      return;
+    }
+
+    printCleanupRef.current?.();
+
+    const url = URL.createObjectURL(selectedPdf.file);
+    const iframe = document.createElement("iframe");
+    iframe.style.position = "fixed";
+    iframe.style.right = "0";
+    iframe.style.bottom = "0";
+    iframe.style.width = "0";
+    iframe.style.height = "0";
+    iframe.style.border = "0";
+
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) {
+        return;
+      }
+      cleaned = true;
+      iframe.remove();
+      URL.revokeObjectURL(url);
+      if (printCleanupRef.current === cleanup) {
+        printCleanupRef.current = null;
+      }
+    };
+
+    printCleanupRef.current = cleanup;
+
+    iframe.onload = () => {
+      const frameWindow = iframe.contentWindow;
+      if (!frameWindow) {
+        cleanup();
+        return;
+      }
+
+      frameWindow.addEventListener("afterprint", cleanup, { once: true });
+      frameWindow.focus();
+      frameWindow.print();
+    };
+
+    iframe.src = url;
+    document.body.appendChild(iframe);
+  }, [selectedPdf]);
+
   return (
     <div className="app-shell">
       <PdfSidebar
@@ -215,7 +386,8 @@ function App() {
         width={sidebarWidth}
         isResizing={isResizing}
         onSelect={setSelectedPdfId}
-        onSelectClick={() => inputRef.current?.click()}
+        onImportClick={() => inputRef.current?.click()}
+        onCreateEmpty={handleCreateEmpty}
         onRemove={handleRemove}
         onResizeStart={handleResizeStart}
       />
@@ -246,8 +418,25 @@ function App() {
           </div>
         )}
 
-        {selectedPdf && <PdfViewer pdf={selectedPdf} />}
+        {selectedPdf && (
+          <PdfViewer
+            pdf={selectedPdf}
+            onAppendPage={(width, height) =>
+              handleAppendPage(selectedPdf.id, width, height)
+            }
+            onReplacePdfFile={(updatedFile, editedPageNumber) =>
+              handleReplacePdfFile(selectedPdf.id, updatedFile, editedPageNumber)
+            }
+            onRename={(nextName) => handleRenamePdf(selectedPdf.id, nextName)}
+          />
+        )}
       </main>
+
+      <ToolSidebar
+        disabled={!selectedPdf}
+        onDownload={handleDownloadPdf}
+        onPrint={handlePrintPdf}
+      />
 
       <DropOverlay visible={isDragging} />
     </div>

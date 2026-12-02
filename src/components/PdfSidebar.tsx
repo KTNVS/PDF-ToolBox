@@ -1,4 +1,4 @@
-import type { PointerEvent } from "react";
+import { useEffect, useRef, useState, type PointerEvent } from "react";
 import type { LoadedPdf } from "../types/pdf";
 
 interface PdfSidebarProps {
@@ -8,7 +8,8 @@ interface PdfSidebarProps {
   width: number;
   isResizing: boolean;
   onSelect: (id: string) => void;
-  onSelectClick: () => void;
+  onImportClick: () => void;
+  onCreateEmpty: () => void;
   onRemove: (id: string) => void;
   onResizeStart: (event: PointerEvent<HTMLDivElement>) => void;
 }
@@ -20,10 +21,42 @@ export function PdfSidebar({
   width,
   isResizing,
   onSelect,
-  onSelectClick,
+  onImportClick,
+  onCreateEmpty,
   onRemove,
   onResizeStart,
 }: PdfSidebarProps) {
+  const [isAddMenuOpen, setIsAddMenuOpen] = useState(false);
+  const addTileRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!isAddMenuOpen) {
+      return;
+    }
+
+    const handlePointerDownOutside = (event: globalThis.PointerEvent) => {
+      if (
+        addTileRef.current &&
+        !addTileRef.current.contains(event.target as Node)
+      ) {
+        setIsAddMenuOpen(false);
+      }
+    };
+
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setIsAddMenuOpen(false);
+      }
+    };
+
+    document.addEventListener("pointerdown", handlePointerDownOutside);
+    document.addEventListener("keydown", handleEscape);
+    return () => {
+      document.removeEventListener("pointerdown", handlePointerDownOutside);
+      document.removeEventListener("keydown", handleEscape);
+    };
+  }, [isAddMenuOpen]);
+
   return (
     <aside className="sidebar" style={{ width }}>
       <div className="sidebar-list">
@@ -76,20 +109,50 @@ export function PdfSidebar({
             </div>
           </div>
         )}
-        <button
-          type="button"
-          className="pdf-add-tile"
-          onClick={onSelectClick}
-          aria-label="Add PDFs"
+        <div
+          ref={addTileRef}
+          className={
+            isAddMenuOpen ? "pdf-add-tile pdf-add-tile-open" : "pdf-add-tile"
+          }
         >
           <span className="pdf-add-sizer" aria-hidden="true">
             <span className="pdf-add-sizer-preview" />
             <span className="pdf-name">&nbsp;</span>
           </span>
-          <span className="pdf-add-plus" aria-hidden="true">
-            +
-          </span>
-        </button>
+          {isAddMenuOpen ? (
+            <div className="pdf-add-options">
+              <button
+                type="button"
+                className="pdf-add-option"
+                onClick={() => {
+                  setIsAddMenuOpen(false);
+                  onImportClick();
+                }}
+              >
+                Import
+              </button>
+              <button
+                type="button"
+                className="pdf-add-option"
+                onClick={() => {
+                  setIsAddMenuOpen(false);
+                  onCreateEmpty();
+                }}
+              >
+                Create
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              className="pdf-add-plus"
+              onClick={() => setIsAddMenuOpen(true)}
+              aria-label="Add PDFs"
+            >
+              +
+            </button>
+          )}
+        </div>
       </div>
       <div
         className={

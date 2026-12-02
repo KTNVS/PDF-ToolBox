@@ -4,4 +4,5 @@ export interface LoadedPdf {
   name: string;
   pageCount: number;
   thumbnailUrl: string;
+  initialFit?: "page";
 }

@@ -58,7 +58,10 @@ export async function appendBlankPageToPdf(
   });
 }
 
-export async function createLoadedPdf(file: File): Promise<LoadedPdf> {
+export async function createLoadedPdf(
+  file: File,
+  options?: { id?: string; name?: string }
+): Promise<LoadedPdf> {
   const loadingTask = await loadPdfDocument(file);
 
   try {
@@ -80,9 +83,9 @@ export async function createLoadedPdf(file: File): Promise<LoadedPdf> {
     await page.render({ canvasContext, viewport, canvas }).promise;
 
     return {
-      id: crypto.randomUUID(),
+      id: options?.id ?? crypto.randomUUID(),
       file,
-      name: file.name,
+      name: options?.name ?? file.name,
       pageCount: pdf.numPages,
       thumbnailUrl: canvas.toDataURL("image/png"),
     };

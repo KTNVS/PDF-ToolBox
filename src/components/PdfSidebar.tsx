@@ -12,6 +12,7 @@ interface PdfSidebarProps {
   onCreateEmpty: () => void;
   onRemove: (id: string) => void;
   onResizeStart: (event: PointerEvent<HTMLDivElement>) => void;
+  onResizeReset: () => void;
 }
 
 export function PdfSidebar({
@@ -25,6 +26,7 @@ export function PdfSidebar({
   onCreateEmpty,
   onRemove,
   onResizeStart,
+  onResizeReset,
 }: PdfSidebarProps) {
   const [isAddMenuOpen, setIsAddMenuOpen] = useState(false);
   const addTileRef = useRef<HTMLDivElement>(null);
@@ -161,6 +163,8 @@ export function PdfSidebar({
             : "sidebar-resizer"
         }
         onPointerDown={onResizeStart}
+        onDoubleClick={onResizeReset}
+        title="Double-click to reset width"
         role="separator"
         aria-orientation="vertical"
         aria-label="Resize sidebar"

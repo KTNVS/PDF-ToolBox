@@ -7,6 +7,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import { DropOverlay } from "./components/DropOverlay";
+import { InfoModal } from "./components/InfoModal";
 import { PdfSidebar } from "./components/PdfSidebar";
 import { PdfViewer } from "./components/PdfViewer";
 import { ToolSidebar } from "./components/ToolSidebar";
@@ -17,11 +18,89 @@ import {
   createLoadedPdf,
   isPdfFile,
 } from "./utils/pdf";
+import {
+  deleteStoredPdf,
+  loadAllStoredPdfs,
+  saveStoredPdf,
+  updateStoredPdf,
+} from "./utils/pdfStorage";
 import "./App.css";
 
 const MIN_SIDEBAR_WIDTH = 110;
 const MAX_SIDEBAR_WIDTH = 420;
 const DEFAULT_SIDEBAR_WIDTH = 200;
+
+const STORAGE_SEEN_INFO_KEY = "pdf-toolbox:seen-info";
+const STORAGE_SIDEBAR_WIDTH_KEY = "pdf-toolbox:sidebar-width";
+const STORAGE_SELECTED_PDF_KEY = "pdf-toolbox:selected-pdf-id";
+
+const INFO_NOTICE_VERSION = 1;
+const INFO_RESURFACE_MS = 180 * 24 * 60 * 60 * 1000;
+
+function readStorage(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeStorage(key: string, value: string | null) {
+  try {
+    if (value === null) {
+      window.localStorage.removeItem(key);
+    } else {
+      window.localStorage.setItem(key, value);
+    }
+  } catch {
+    return;
+  }
+}
+
+function writeSeenInfo() {
+  writeStorage(
+    STORAGE_SEEN_INFO_KEY,
+    JSON.stringify({
+      version: INFO_NOTICE_VERSION,
+      lastActiveAt: Date.now(),
+    })
+  );
+}
+
+function shouldShowInfoModal(): boolean {
+  const raw = readStorage(STORAGE_SEEN_INFO_KEY);
+  if (!raw) {
+    return true;
+  }
+
+  try {
+    const parsed = JSON.parse(raw) as {
+      version?: unknown;
+      lastActiveAt?: unknown;
+    };
+    if (
+      typeof parsed.version !== "number" ||
+      typeof parsed.lastActiveAt !== "number"
+    ) {
+      return true;
+    }
+    if (parsed.version !== INFO_NOTICE_VERSION) {
+      return true;
+    }
+    return Date.now() - parsed.lastActiveAt >= INFO_RESURFACE_MS;
+  } catch {
+    return true;
+  }
+}
+
+function getInitialSidebarWidth(): number {
+  const raw = readStorage(STORAGE_SIDEBAR_WIDTH_KEY);
+  const parsed = raw ? Number(raw) : Number.NaN;
+  if (Number.isFinite(parsed)) {
+    return Math.min(MAX_SIDEBAR_WIDTH, Math.max(MIN_SIDEBAR_WIDTH, parsed));
+  }
+  return DEFAULT_SIDEBAR_WIDTH;
+}
 
 function hasFiles(event: DragEvent): boolean {
   return Array.from(event.dataTransfer?.types ?? []).includes("Files");
@@ -44,19 +123,41 @@ function App() {
   const [pdfs, setPdfs] = useState<LoadedPdf[]>([]);
   const [selectedPdfId, setSelectedPdfId] = useState<string | null>(null);
   const [rejectedFiles, setRejectedFiles] = useState<string[]>([]);
+  const [storageError, setStorageError] = useState<string | null>(null);
   const [loadingCount, setLoadingCount] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
-  const [sidebarWidth, setSidebarWidth] = useState(DEFAULT_SIDEBAR_WIDTH);
+  const [sidebarWidth, setSidebarWidth] = useState(getInitialSidebarWidth);
   const [isResizing, setIsResizing] = useState(false);
+  const [isInfoOpen, setIsInfoOpen] = useState(shouldShowInfoModal);
+
   const dragDepthRef = useRef(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const resizeCleanupRef = useRef<(() => void) | null>(null);
   const printCleanupRef = useRef<(() => void) | null>(null);
   const pdfsRef = useRef<LoadedPdf[]>(pdfs);
+  const nextOrderRef = useRef(0);
+  const hasHydratedRef = useRef(false);
 
   useEffect(() => {
     pdfsRef.current = pdfs;
   }, [pdfs]);
+
+  useEffect(() => {
+    writeStorage(STORAGE_SIDEBAR_WIDTH_KEY, String(sidebarWidth));
+  }, [sidebarWidth]);
+
+  useEffect(() => {
+    if (!hasHydratedRef.current) {
+      return;
+    }
+    writeStorage(STORAGE_SELECTED_PDF_KEY, selectedPdfId);
+  }, [selectedPdfId]);
+
+  useEffect(() => {
+    if (!isInfoOpen) {
+      writeSeenInfo();
+    }
+  }, [isInfoOpen]);
 
   useEffect(() => {
     return () => {
@@ -64,53 +165,162 @@ function App() {
     };
   }, []);
 
-  const handleFiles = useCallback(async (files: File[]) => {
-    const validFiles: File[] = [];
-    const rejected: string[] = [];
-
-    for (const file of files) {
-      if (await isPdfFile(file)) {
-        validFiles.push(file);
-      } else {
-        rejected.push(file.name);
-      }
-    }
-
-    setRejectedFiles(rejected);
-
-    if (validFiles.length === 0) {
-      return;
-    }
-
-    setLoadingCount((count) => count + validFiles.length);
-
+  const persistTask = useCallback(async (operation: Promise<void>) => {
     try {
-      const results = await Promise.allSettled(
-        validFiles.map((file) => createLoadedPdf(file))
+      await operation;
+    } catch (err) {
+      setStorageError(
+        err instanceof Error
+          ? err.message
+          : "Could not save PDF to browser storage"
       );
-
-      const loaded: LoadedPdf[] = [];
-      const failedNames: string[] = [];
-
-      results.forEach((result, index) => {
-        if (result.status === "fulfilled") {
-          loaded.push(result.value);
-        } else {
-          failedNames.push(validFiles[index].name);
-        }
-      });
-
-      if (loaded.length > 0) {
-        setPdfs((prev) => [...prev, ...loaded]);
-      }
-
-      if (failedNames.length > 0) {
-        setRejectedFiles((prev) => [...prev, ...failedNames]);
-      }
-    } finally {
-      setLoadingCount((count) => Math.max(0, count - validFiles.length));
     }
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    const hydrate = async () => {
+      try {
+        const records = await loadAllStoredPdfs();
+        if (cancelled) {
+          return;
+        }
+
+        const maxOrder = records.reduce(
+          (max, record) => Math.max(max, record.order),
+          -1
+        );
+        nextOrderRef.current = maxOrder + 1;
+
+        if (records.length === 0) {
+          hasHydratedRef.current = true;
+          return;
+        }
+
+        setLoadingCount((count) => count + records.length);
+
+        try {
+          const results = await Promise.allSettled(
+            records.map((record) => {
+              const file = new File([record.blob], record.name, {
+                type: "application/pdf",
+              });
+              return createLoadedPdf(file, {
+                id: record.id,
+                name: record.name,
+              });
+            })
+          );
+
+          if (cancelled) {
+            return;
+          }
+
+          const restored: LoadedPdf[] = [];
+          for (const result of results) {
+            if (result.status === "fulfilled") {
+              restored.push(result.value);
+            }
+          }
+
+          setPdfs(restored);
+
+          const savedSelectedId = readStorage(STORAGE_SELECTED_PDF_KEY);
+          if (
+            savedSelectedId &&
+            restored.some((item) => item.id === savedSelectedId)
+          ) {
+            setSelectedPdfId(savedSelectedId);
+          }
+
+          hasHydratedRef.current = true;
+        } finally {
+          if (!cancelled) {
+            setLoadingCount((count) => Math.max(0, count - records.length));
+          }
+        }
+      } catch (err) {
+        if (!cancelled) {
+          hasHydratedRef.current = true;
+          setStorageError(
+            err instanceof Error
+              ? err.message
+              : "Could not restore saved PDFs from browser storage"
+          );
+        }
+      }
+    };
+
+    void hydrate();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleFiles = useCallback(
+    async (files: File[]) => {
+      const validFiles: File[] = [];
+      const rejected: string[] = [];
+
+      for (const file of files) {
+        if (await isPdfFile(file)) {
+          validFiles.push(file);
+        } else {
+          rejected.push(file.name);
+        }
+      }
+
+      setRejectedFiles(rejected);
+
+      if (validFiles.length === 0) {
+        return;
+      }
+
+      setLoadingCount((count) => count + validFiles.length);
+
+      try {
+        const results = await Promise.allSettled(
+          validFiles.map((file) => createLoadedPdf(file))
+        );
+
+        const loaded: LoadedPdf[] = [];
+        const failedNames: string[] = [];
+
+        results.forEach((result, index) => {
+          if (result.status === "fulfilled") {
+            loaded.push(result.value);
+          } else {
+            failedNames.push(validFiles[index].name);
+          }
+        });
+
+        if (loaded.length > 0) {
+          setPdfs((prev) => [...prev, ...loaded]);
+          for (const item of loaded) {
+            const order = nextOrderRef.current++;
+            void persistTask(
+              saveStoredPdf({
+                id: item.id,
+                name: item.name,
+                pageCount: item.pageCount,
+                blob: item.file,
+                order,
+              })
+            );
+          }
+        }
+
+        if (failedNames.length > 0) {
+          setRejectedFiles((prev) => [...prev, ...failedNames]);
+        }
+      } finally {
+        setLoadingCount((count) => Math.max(0, count - validFiles.length));
+      }
+    },
+    [persistTask]
+  );
 
   useEffect(() => {
     const handleDragEnter = (event: DragEvent) => {
@@ -218,17 +428,31 @@ function App() {
     [sidebarWidth]
   );
 
+  const handleResizeReset = useCallback(() => {
+    setSidebarWidth(DEFAULT_SIDEBAR_WIDTH);
+  }, []);
+
   const handleCreateEmpty = useCallback(async () => {
     const file = await createEmptyPdfFile(getNextUntitledName(pdfsRef.current));
     setLoadingCount((count) => count + 1);
     try {
       const loaded = await createLoadedPdf(file);
+      const order = nextOrderRef.current++;
       setPdfs((prev) => [...prev, { ...loaded, initialFit: "page" }]);
       setSelectedPdfId(loaded.id);
+      void persistTask(
+        saveStoredPdf({
+          id: loaded.id,
+          name: loaded.name,
+          pageCount: loaded.pageCount,
+          blob: loaded.file,
+          order,
+        })
+      );
     } finally {
       setLoadingCount((count) => Math.max(0, count - 1));
     }
-  }, []);
+  }, [persistTask]);
 
   const handleAppendPage = useCallback(
     async (pdfId: string, width: number, height: number) => {
@@ -242,6 +466,7 @@ function App() {
         width,
         height
       );
+      const nextPageCount = target.pageCount + 1;
 
       setPdfs((prev) =>
         prev.map((item) =>
@@ -249,13 +474,20 @@ function App() {
             ? {
                 ...item,
                 file: updatedFile,
-                pageCount: item.pageCount + 1,
+                pageCount: nextPageCount,
               }
             : item
         )
       );
+
+      void persistTask(
+        updateStoredPdf(pdfId, {
+          blob: updatedFile,
+          pageCount: nextPageCount,
+        })
+      );
     },
-    []
+    [persistTask]
   );
 
   const handleReplacePdfFile = useCallback(
@@ -277,30 +509,45 @@ function App() {
             : item
         )
       );
+
+      void persistTask(updateStoredPdf(pdfId, { blob: updatedFile }));
     },
-    []
+    [persistTask]
   );
 
-  const handleRenamePdf = useCallback((pdfId: string, rawName: string) => {
-    const trimmed = rawName.trim().replace(/\.pdf$/i, "").trim();
-    if (!trimmed) {
-      return;
-    }
-    const nextName = `${trimmed}.pdf`;
-    setPdfs((prev) =>
-      prev.map((item) =>
-        item.id === pdfId ? { ...item, name: nextName } : item
-      )
-    );
-  }, []);
+  const handleRenamePdf = useCallback(
+    (pdfId: string, rawName: string) => {
+      const trimmed = rawName.trim().replace(/\.pdf$/i, "").trim();
+      if (!trimmed) {
+        return;
+      }
+      const nextName = `${trimmed}.pdf`;
+      setPdfs((prev) =>
+        prev.map((item) =>
+          item.id === pdfId ? { ...item, name: nextName } : item
+        )
+      );
+      void persistTask(updateStoredPdf(pdfId, { name: nextName }));
+    },
+    [persistTask]
+  );
 
-  const handleRemove = useCallback((id: string) => {
-    setPdfs((prev) => prev.filter((pdf) => pdf.id !== id));
-    setSelectedPdfId((prev) => (prev === id ? null : prev));
-  }, []);
+  const handleRemove = useCallback(
+    (id: string) => {
+      setPdfs((prev) => prev.filter((pdf) => pdf.id !== id));
+      setSelectedPdfId((prev) => (prev === id ? null : prev));
+      void persistTask(deleteStoredPdf(id));
+    },
+    [persistTask]
+  );
 
   const handleDismissError = useCallback(() => {
     setRejectedFiles([]);
+  }, []);
+
+  const handleCloseInfo = useCallback(() => {
+    writeSeenInfo();
+    setIsInfoOpen(false);
   }, []);
 
   const handleInputChange = (event: ChangeEvent<HTMLInputElement>) => {
@@ -312,6 +559,7 @@ function App() {
   };
 
   const selectedPdf = pdfs.find((pdf) => pdf.id === selectedPdfId) ?? null;
+  const totalBytes = pdfs.reduce((sum, pdf) => sum + pdf.file.size, 0);
 
   const handleDownloadPdf = useCallback(() => {
     if (!selectedPdf) {
@@ -390,6 +638,7 @@ function App() {
         onCreateEmpty={handleCreateEmpty}
         onRemove={handleRemove}
         onResizeStart={handleResizeStart}
+        onResizeReset={handleResizeReset}
       />
 
       <main className="main-content">
@@ -418,6 +667,21 @@ function App() {
           </div>
         )}
 
+        {storageError && (
+          <div className="error-banner" role="alert">
+            <div>
+              <strong>Storage error:</strong> {storageError}
+            </div>
+            <button
+              type="button"
+              className="error-dismiss"
+              onClick={() => setStorageError(null)}
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
         {selectedPdf && (
           <PdfViewer
             pdf={selectedPdf}
@@ -436,9 +700,17 @@ function App() {
         disabled={!selectedPdf}
         onDownload={handleDownloadPdf}
         onPrint={handlePrintPdf}
+        onOpenInfo={() => setIsInfoOpen(true)}
       />
 
       <DropOverlay visible={isDragging} />
+
+      <InfoModal
+        open={isInfoOpen}
+        onClose={handleCloseInfo}
+        pdfCount={pdfs.length}
+        totalBytes={totalBytes}
+      />
     </div>
   );
 }

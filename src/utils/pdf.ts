@@ -58,6 +58,35 @@ export async function appendBlankPageToPdf(
   });
 }
 
+/**
+ * Removes one page (1-based). A PDF can't have zero pages, so deleting the
+ * last remaining page replaces it with a blank page of the same size.
+ */
+export async function deletePageFromPdf(
+  file: File,
+  pageNumber: number
+): Promise<{ file: File; pageCount: number }> {
+  const pdfDoc = await PDFDocument.load(await file.arrayBuffer());
+  const index = pageNumber - 1;
+  if (index < 0 || index >= pdfDoc.getPageCount()) {
+    throw new Error(`Page ${pageNumber} doesn't exist`);
+  }
+
+  const { width, height } = pdfDoc.getPage(index).getSize();
+  pdfDoc.removePage(index);
+  if (pdfDoc.getPageCount() === 0) {
+    pdfDoc.addPage([width, height]);
+  }
+
+  const bytes = await pdfDoc.save();
+  return {
+    file: new File([new Uint8Array(bytes)], file.name, {
+      type: "application/pdf",
+    }),
+    pageCount: pdfDoc.getPageCount(),
+  };
+}
+
 export async function createLoadedPdf(
   file: File,
   options?: { id?: string; name?: string }

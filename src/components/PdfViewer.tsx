@@ -24,6 +24,8 @@ import {
   parsePageElements,
 } from "../utils/mupdfEditor";
 import { loadPdfDocument } from "../utils/pdf";
+import { useConfirm } from "./ConfirmDialog";
+import { Icon } from "./Icon";
 import { PageEditOverlay } from "./PageEditOverlay";
 
 const MIN_SCALE = 0.25;
@@ -59,6 +61,9 @@ interface PdfPageCanvasProps {
   onMount: (pageNumber: number, element: HTMLDivElement | null) => void;
   onSizeResolved: (pageNumber: number, size: PageSize) => void;
   editOverlay?: ReactNode;
+  onDelete?: (anchor: HTMLElement) => void;
+  deleteDisabled?: boolean;
+  deleteTitle?: string;
 }
 
 function PdfPageCanvas({
@@ -71,6 +76,9 @@ function PdfPageCanvas({
   onMount,
   onSizeResolved,
   editOverlay,
+  onDelete,
+  deleteDisabled,
+  deleteTitle,
 }: PdfPageCanvasProps) {
   const pageRef = useRef<HTMLDivElement>(null);
   const canvasHostRef = useRef<HTMLDivElement>(null);
@@ -200,6 +208,22 @@ function PdfPageCanvas({
     >
       <div ref={canvasHostRef} className="viewer-page-canvas-host" />
       {editOverlay}
+      {onDelete && (
+        <button
+          type="button"
+          className="tile-remove viewer-page-remove"
+          onPointerDown={(event) => event.stopPropagation()}
+          onClick={(event) => {
+            event.stopPropagation();
+            onDelete(event.currentTarget);
+          }}
+          disabled={deleteDisabled}
+          title={deleteTitle}
+          aria-label={`Delete page ${pageNumber}`}
+        >
+          <Icon name="close" />
+        </button>
+      )}
     </div>
   );
 }
@@ -207,6 +231,7 @@ function PdfPageCanvas({
 interface PdfViewerProps {
   pdf: LoadedPdf;
   onAppendPage: (width: number, height: number) => Promise<void>;
+  onDeletePage: (pageNumber: number) => Promise<void>;
   onReplacePdfFile: (
     updatedFile: File,
     editedPageNumber?: number
@@ -217,6 +242,7 @@ interface PdfViewerProps {
 export function PdfViewer({
   pdf,
   onAppendPage,
+  onDeletePage,
   onReplacePdfFile,
   onRename,
 }: PdfViewerProps) {
@@ -238,7 +264,9 @@ export function PdfViewer({
   const [isZoomMenuOpen, setIsZoomMenuOpen] = useState(false);
   const [zoomInput, setZoomInput] = useState("100");
   const [isPanning, setIsPanning] = useState(false);
+  const confirm = useConfirm();
   const [isAddingPage, setIsAddingPage] = useState(false);
+  const [deletingPage, setDeletingPage] = useState<number | null>(null);
   const [canStepPrev, setCanStepPrev] = useState(false);
   const [canStepNext, setCanStepNext] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -257,6 +285,17 @@ export function PdfViewer({
   const isEditingPageRef = useRef(false);
   const pendingSnapPageRef = useRef<number | null>(null);
   const pendingRefitModeRef = useRef<"width" | "page" | null>(null);
+  // Zooming keeps one point fixed on screen: the spot on `page` at fraction
+  // (fx, fy) of its size stays under (clientX, clientY) once `scale` applies.
+  const pendingZoomAnchorRef = useRef<{
+    page: number;
+    fx: number;
+    fy: number;
+    clientX: number;
+    clientY: number;
+    scale: number;
+  } | null>(null);
+  const scaleRef = useRef(1);
   const loadedPdfIdRef = useRef<string | null>(null);
   const activeLoadingTaskRef = useRef<PDFDocumentLoadingTask | null>(null);
   const parsedPagesRef = useRef<Record<number, ParsedPageData>>(parsedPages);
@@ -266,6 +305,14 @@ export function PdfViewer({
   useEffect(() => {
     pageCountRef.current = pageCount;
   }, [pageCount]);
+
+  // Deleting pages can leave the current page past the end.
+  useEffect(() => {
+    if (currentPage > pageCount) {
+      setCurrentPage(pageCount);
+      setPageInput(String(pageCount));
+    }
+  }, [currentPage, pageCount]);
 
   useEffect(() => {
     parsedPagesRef.current = parsedPages;
@@ -292,6 +339,9 @@ export function PdfViewer({
   const ensurePageParsed = useCallback(
     async (targetPageNumber: number) => {
       if (
+        // After a page is deleted, pdf.file already has fewer pages while the
+        // viewer still shows the old ones until the new document loads.
+        targetPageNumber > pdf.pageCount ||
         parsedPagesRef.current[targetPageNumber] ||
         parsingInFlightRef.current.has(targetPageNumber)
       ) {
@@ -326,7 +376,7 @@ export function PdfViewer({
         parsingInFlightRef.current.delete(targetPageNumber);
       }
     },
-    [pdf.file]
+    [pdf.file, pdf.pageCount]
   );
 
   useEffect(() => {
@@ -572,6 +622,61 @@ export function PdfViewer({
   }, [updateScrollNavState]);
 
   useEffect(() => {
+    scaleRef.current = scale;
+  }, [scale]);
+
+  /**
+   * Zooms to `nextScale` keeping the point under `anchor` (client coords) in
+   * place; without an anchor, the centre of the viewport stays put.
+   */
+  const zoomTo = useCallback(
+    (nextScale: number, anchor?: { x: number; y: number }) => {
+      const target = clampScale(nextScale);
+      if (Math.abs(target - scaleRef.current) < 0.0001) {
+        return;
+      }
+
+      const viewport = viewportRef.current;
+      if (viewport) {
+        const viewportRect = viewport.getBoundingClientRect();
+        const clientX = anchor?.x ?? viewportRect.left + viewportRect.width / 2;
+        const clientY = anchor?.y ?? viewportRect.top + viewportRect.height / 2;
+
+        // The page under the point, or the vertically nearest one (in a gap).
+        let best: { page: number; rect: DOMRect; distance: number } | null = null;
+        for (const [page, element] of pageElementsRef.current) {
+          const rect = element.getBoundingClientRect();
+          const distance =
+            clientY < rect.top
+              ? rect.top - clientY
+              : clientY > rect.bottom
+                ? clientY - rect.bottom
+                : 0;
+          if (!best || distance < best.distance) {
+            best = { page, rect, distance };
+          }
+        }
+
+        pendingZoomAnchorRef.current =
+          best && best.rect.width > 0 && best.rect.height > 0
+            ? {
+                page: best.page,
+                fx: (clientX - best.rect.left) / best.rect.width,
+                fy: (clientY - best.rect.top) / best.rect.height,
+                clientX,
+                clientY,
+                scale: target,
+              }
+            : null;
+      }
+
+      scaleRef.current = target;
+      setScale(target);
+    },
+    []
+  );
+
+  useEffect(() => {
     const viewport = viewportRef.current;
     if (!viewport) {
       return;
@@ -584,14 +689,17 @@ export function PdfViewer({
 
       event.preventDefault();
       const factor = event.deltaY < 0 ? 1.12 : 1 / 1.12;
-      setScale((prev) => clampScale(prev * factor));
+      zoomTo(scaleRef.current * factor, {
+        x: event.clientX,
+        y: event.clientY,
+      });
     };
 
     viewport.addEventListener("wheel", handleWheel, { passive: false });
     return () => {
       viewport.removeEventListener("wheel", handleWheel);
     };
-  }, []);
+  }, [zoomTo]);
 
   useEffect(() => {
     return () => {
@@ -611,6 +719,20 @@ export function PdfViewer({
   }, []);
 
   useLayoutEffect(() => {
+    const zoomAnchor = pendingZoomAnchorRef.current;
+    if (zoomAnchor && Math.abs(zoomAnchor.scale - scale) < 0.0001) {
+      pendingZoomAnchorRef.current = null;
+      const viewport = viewportRef.current;
+      const element = pageElementsRef.current.get(zoomAnchor.page);
+      if (viewport && element) {
+        const rect = element.getBoundingClientRect();
+        viewport.scrollLeft +=
+          rect.left + zoomAnchor.fx * rect.width - zoomAnchor.clientX;
+        viewport.scrollTop +=
+          rect.top + zoomAnchor.fy * rect.height - zoomAnchor.clientY;
+      }
+    }
+
     const pendingMode = pendingRefitModeRef.current;
     if (pendingMode !== null) {
       pendingRefitModeRef.current = null;
@@ -904,6 +1026,33 @@ export function PdfViewer({
     pageData.items.some(isItemModified)
   );
 
+  const handleDeletePage = async (pageNumber: number, anchor: HTMLElement) => {
+    if (deletingPage !== null || hasUnsavedEdits || isApplyingEdits) {
+      return;
+    }
+    const confirmed = await confirm({
+      title: `Delete page ${pageNumber}?`,
+      confirmLabel: "Delete",
+      anchor,
+    });
+    if (!confirmed) {
+      return;
+    }
+    setDeletingPage(pageNumber);
+    try {
+      // Page numbers after this one shift down; cached sizes are stale.
+      pageSizesRef.current.clear();
+      await onDeletePage(pageNumber);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : "Failed to delete page");
+    } finally {
+      setDeletingPage(null);
+    }
+  };
+
+  const pageDeleteBlocked =
+    deletingPage !== null || hasUnsavedEdits || isApplyingEdits;
+
   const handleApplyEdits = async () => {
     if (isApplyingEdits || !hasUnsavedEdits) {
       return;
@@ -991,7 +1140,7 @@ export function PdfViewer({
     event.preventDefault();
     const parsed = Number(zoomInput);
     if (Number.isFinite(parsed) && parsed > 0) {
-      setScale(clampScale(parsed / 100));
+      zoomTo(parsed / 100);
     }
     setIsZoomMenuOpen(false);
   };
@@ -1059,36 +1208,41 @@ export function PdfViewer({
           <div className="viewer-page-nav">
             <button
               type="button"
-              className="viewer-btn"
+              className="viewer-page-step"
               onClick={() => stepPage(-1)}
               disabled={!pdfDoc || !canStepPrev}
               aria-label="Previous page"
             >
-              &lt;
+              <Icon name="chevron-left" />
             </button>
-            <input
-              type="text"
-              inputMode="numeric"
-              className="viewer-page-input"
-              value={pageInput}
-              onChange={handlePageInputChange}
-              onFocus={(event) => {
-                isEditingPageRef.current = true;
-                event.currentTarget.select();
-              }}
-              onBlur={commitPageInput}
-              onKeyDown={handlePageInputKeyDown}
-              aria-label="Page number"
-            />
-            <span className="viewer-page-total">/ {pageCount}</span>
+            <label className="viewer-page-field">
+              <input
+                type="text"
+                inputMode="numeric"
+                className="viewer-page-input"
+                style={{ width: `${Math.max(1, String(pageCount).length)}ch` }}
+                value={pageInput}
+                onChange={handlePageInputChange}
+                onFocus={(event) => {
+                  isEditingPageRef.current = true;
+                  event.currentTarget.select();
+                }}
+                onBlur={commitPageInput}
+                onKeyDown={handlePageInputKeyDown}
+                aria-label="Page number"
+              />
+              <span className="viewer-page-total">
+                <span aria-hidden="true">/</span> {pageCount}
+              </span>
+            </label>
             <button
               type="button"
-              className="viewer-btn"
+              className="viewer-page-step"
               onClick={() => stepPage(1)}
               disabled={!pdfDoc || !canStepNext}
               aria-label="Next page"
             >
-              &gt;
+              <Icon name="chevron-right" />
             </button>
           </div>
         </div>
@@ -1102,7 +1256,7 @@ export function PdfViewer({
                 onClick={() => void handleApplyEdits()}
                 disabled={isApplyingEdits}
               >
-                {isApplyingEdits ? "Applying..." : "Apply"}
+                {isApplyingEdits ? "Applying…" : "Apply"}
               </button>
               <button
                 type="button"
@@ -1118,20 +1272,20 @@ export function PdfViewer({
           <button
             type="button"
             className="viewer-btn"
-            onClick={() => setScale((prev) => clampScale(prev - 0.25))}
+            onClick={() => zoomTo(scale - 0.25)}
             disabled={scale <= MIN_SCALE}
             aria-label="Zoom out"
           >
-            −
+            <Icon name="minus" />
           </button>
           <button
             type="button"
             className="viewer-btn"
-            onClick={() => setScale((prev) => clampScale(prev + 0.25))}
+            onClick={() => zoomTo(scale + 0.25)}
             disabled={scale >= MAX_SCALE}
             aria-label="Zoom in"
           >
-            +
+            <Icon name="plus" />
           </button>
           <div ref={zoomMenuRef} className="viewer-zoom-dropdown">
             <button
@@ -1143,22 +1297,14 @@ export function PdfViewer({
               aria-label="Zoom options"
             >
               <span>{Math.round(scale * 100)}%</span>
-              <svg
+              <Icon
+                name="chevron-down"
                 className={
                   isZoomMenuOpen
                     ? "viewer-zoom-caret viewer-zoom-caret-open"
                     : "viewer-zoom-caret"
                 }
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2.25"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                aria-hidden="true"
-              >
-                <path d="m6 9 6 6 6-6" />
-              </svg>
+              />
             </button>
 
             {isZoomMenuOpen && (
@@ -1248,6 +1394,13 @@ export function PdfViewer({
                   onNearViewport={ensurePageParsed}
                   onMount={handlePageMount}
                   onSizeResolved={handlePageSizeResolved}
+                  onDelete={(anchor) => void handleDeletePage(pageNumber, anchor)}
+                  deleteDisabled={pageDeleteBlocked}
+                  deleteTitle={
+                    hasUnsavedEdits
+                      ? "Apply or cancel edits first"
+                      : `Delete page ${pageNumber}`
+                  }
                   editOverlay={
                     pageData ? (
                       <PageEditOverlay
@@ -1276,9 +1429,11 @@ export function PdfViewer({
               disabled={isAddingPage}
               aria-label="Add blank page"
             >
-              <span className="viewer-add-page-plus" aria-hidden="true">
-                {isAddingPage ? "..." : "+"}
-              </span>
+              {isAddingPage ? (
+                <span className="viewer-add-page-pending">Adding page…</span>
+              ) : (
+                <Icon name="plus" className="viewer-add-page-plus" />
+              )}
             </button>
           </div>
         )}

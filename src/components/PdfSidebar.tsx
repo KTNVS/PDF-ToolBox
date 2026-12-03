@@ -1,3 +1,4 @@
+import { Icon } from "./Icon";
 import { useEffect, useRef, useState, type PointerEvent } from "react";
 import type { LoadedPdf } from "../types/pdf";
 
@@ -10,7 +11,7 @@ interface PdfSidebarProps {
   onSelect: (id: string) => void;
   onImportClick: () => void;
   onCreateEmpty: () => void;
-  onRemove: (id: string) => void;
+  onRemove: (id: string, anchor: HTMLElement) => void | Promise<void>;
   onResizeStart: (event: PointerEvent<HTMLDivElement>) => void;
   onResizeReset: () => void;
 }
@@ -80,22 +81,26 @@ export function PdfSidebar({
               role="button"
               tabIndex={0}
             >
-              <button
-                type="button"
-                className="pdf-remove"
-                onClick={(event) => {
-                  event.stopPropagation();
-                  onRemove(pdf.id);
-                }}
-                aria-label={`Remove ${pdf.name}`}
-              >
-                ×
-              </button>
               <div className="pdf-preview">
-                <img
-                  src={pdf.thumbnailUrl}
-                  alt={`First page of ${pdf.name}`}
-                />
+                {/* Shrink-wraps the page image so the x sits on the page's
+                    own corner, whatever its shape. */}
+                <div className="pdf-thumb">
+                  <img
+                    src={pdf.thumbnailUrl}
+                    alt={`First page of ${pdf.name}`}
+                  />
+                  <button
+                    type="button"
+                    className="tile-remove pdf-thumb-remove"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      void onRemove(pdf.id, event.currentTarget);
+                    }}
+                    aria-label={`Remove ${pdf.name}`}
+                  >
+                    <Icon name="close" />
+                  </button>
+                </div>
               </div>
               <div className="pdf-name" title={pdf.name}>
                 {pdf.name}
@@ -105,7 +110,7 @@ export function PdfSidebar({
         })}
         {loadingCount > 0 && (
           <div className="pdf-card pdf-loading">
-            <div className="pdf-preview">Loading...</div>
+            <div className="pdf-preview">Loading…</div>
             <div className="pdf-name">
               {loadingCount} {loadingCount === 1 ? "file" : "files"}
             </div>
@@ -151,7 +156,7 @@ export function PdfSidebar({
               onClick={() => setIsAddMenuOpen(true)}
               aria-label="Add PDFs"
             >
-              +
+              <Icon name="plus" />
             </button>
           )}
         </div>

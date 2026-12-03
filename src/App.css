@@ -8,8 +8,8 @@
 .sidebar {
   position: relative;
   flex: 0 0 auto;
-  background-color: #1a1a1a;
-  border-right: 1px solid #2e2e2e;
+  background-color: var(--surface);
+  border-right: 1px solid var(--border-subtle);
   padding: 12px;
   display: flex;
   flex-direction: column;
@@ -27,7 +27,7 @@
 
 .sidebar-resizer:hover,
 .sidebar-resizer-active {
-  background-color: rgba(96, 165, 250, 0.55);
+  background-color: color-mix(in srgb, var(--accent) 55%, transparent);
 }
 
 .sidebar-list {
@@ -44,23 +44,23 @@
   width: 100%;
   flex: 0 0 auto;
   padding: 8px;
-  border: 1px dashed #404040;
-  border-radius: 6px;
+  border: 1px dashed var(--border);
+  border-radius: 0;
   background-color: transparent;
-  color: #8c8c8c;
+  color: var(--text-muted);
   display: block;
   container-type: inline-size;
 }
 
 .pdf-add-tile:not(.pdf-add-tile-open):hover {
-  border-color: #737373;
-  background-color: #222222;
-  color: #e5e5e5;
+  border-color: var(--accent);
+  background-color: var(--surface-raised);
+  color: var(--text);
 }
 
 .pdf-add-tile-open {
-  border-color: #60a5fa;
-  background-color: #1f1f1f;
+  border-color: var(--accent);
+  background-color: var(--surface-raised);
 }
 
 .pdf-add-sizer {
@@ -106,25 +106,24 @@
 .pdf-add-option {
   width: 100%;
   padding: 7px 4px;
-  border: 1px solid #333333;
-  border-radius: 5px;
-  background-color: #262626;
-  color: #e5e5e5;
-  font-size: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background-color: var(--surface-raised);
+  color: var(--text);
+  font-size: var(--text-xs);
   cursor: pointer;
 }
 
 .pdf-add-option:hover {
-  background-color: #333333;
-  border-color: #4a4a4a;
+  background-color: var(--surface-hover);
 }
 
 .pdf-card {
   position: relative;
   width: 100%;
-  background-color: #222222;
-  border: 1px solid #333333;
-  border-radius: 6px;
+  background-color: var(--surface-raised);
+  border: 1px solid var(--border);
+  border-radius: 0;
   padding: 8px;
   display: flex;
   flex-direction: column;
@@ -133,24 +132,26 @@
 }
 
 .pdf-card:hover {
-  border-color: #4a4a4a;
+  background-color: var(--surface-hover);
 }
 
 .pdf-card-selected {
-  border-color: #60a5fa;
+  border-color: var(--accent);
 }
 
-.pdf-remove {
+/* Remove (x) button shared by every tile that can be closed: PDF cards in
+   the sidebar and pages in the viewer. Same size and corner everywhere. */
+.tile-remove {
   position: absolute;
   top: 4px;
   right: 4px;
-  width: 22px;
-  height: 22px;
-  border: 1px solid #404040;
-  border-radius: 4px;
-  background-color: #262626;
-  color: #d4d4d4;
-  font-size: 14px;
+  width: 18px;
+  height: 18px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background-color: var(--surface-raised);
+  color: var(--text);
+  font-size: var(--text-md);
   line-height: 1;
   cursor: pointer;
   display: flex;
@@ -160,35 +161,61 @@
   z-index: 1;
 }
 
-.pdf-remove:hover {
-  background-color: #333333;
-  color: #ffffff;
+/* Quiet at rest; turns the delete colour only when you are about to use it. */
+.tile-remove:hover:not(:disabled),
+.tile-remove:focus-visible,
+.tile-remove[data-confirm-open] {
+  border-color: var(--danger-solid);
+  background-color: var(--danger-solid);
+  color: var(--on-danger);
 }
 
+.tile-remove > .icon {
+  width: 60%;
+  height: 60%;
+}
+
+/* A fixed 3:4 slot with no fill or frame of its own: a page of any shape
+   (landscape, square) sits centred on the card, with nothing behind it. */
 .pdf-preview {
   width: 100%;
   aspect-ratio: 3 / 4;
-  background-color: #141414;
-  border: 1px solid #2e2e2e;
-  border-radius: 4px;
+  background-color: transparent;
+  border: 0;
+  border-radius: 0;
+  /* Its size is the reference for the image limits below (cqw / cqh). */
+  container-type: size;
   display: flex;
   align-items: center;
   justify-content: center;
-  overflow: hidden;
-  font-size: 12px;
-  color: #8c8c8c;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
 }
 
-.pdf-preview img {
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
+.pdf-thumb {
+  position: relative;
+  display: flex;
+}
+
+/* Largest size that fits the slot without stretching: the image box is the
+   page itself, so the x can be placed on its corner. */
+.pdf-thumb img {
   display: block;
+  width: auto;
+  height: auto;
+  max-width: 100cqw;
+  max-height: 100cqh;
+}
+
+/* Same proportion as the page x in the viewer: ~18% hangs outside. */
+.pdf-thumb-remove {
+  top: -3px;
+  right: -3px;
 }
 
 .pdf-name {
-  font-size: 12px;
-  color: #e5e5e5;
+  font-size: var(--text-xs);
+  color: var(--text);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -210,12 +237,12 @@
 
 .error-banner {
   margin: 12px 16px 0;
-  background-color: #2a1215;
-  border: 1px solid #7f1d1d;
-  color: #fca5a5;
-  border-radius: 6px;
+  background-color: var(--surface-raised);
+  border: 1px solid var(--danger);
+  color: var(--danger);
+  border-radius: var(--radius-md);
   padding: 10px 12px;
-  font-size: 13px;
+  font-size: var(--text-sm);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -225,17 +252,17 @@
 
 .error-dismiss {
   flex: 0 0 auto;
-  border: 1px solid #991b1b;
-  background-color: #1f1f1f;
-  color: #fca5a5;
-  border-radius: 4px;
+  border: 1px solid var(--danger);
+  background-color: var(--surface-raised);
+  color: var(--danger);
+  border-radius: var(--radius-sm);
   padding: 4px 8px;
-  font-size: 12px;
+  font-size: var(--text-xs);
   cursor: pointer;
 }
 
 .error-dismiss:hover {
-  background-color: #450a0a;
+  background-color: var(--surface-hover);
 }
 
 .viewer {
@@ -247,8 +274,8 @@
 
 .viewer-toolbar {
   flex: 0 0 auto;
-  background-color: #1a1a1a;
-  border-bottom: 1px solid #2e2e2e;
+  background-color: var(--surface);
+  border-bottom: 1px solid var(--border-subtle);
   padding: 8px 16px;
   display: flex;
   align-items: center;
@@ -264,9 +291,10 @@
 }
 
 .viewer-title {
-  font-size: 13px;
+  font-family: var(--font-heading);
+  font-size: var(--text-sm);
   font-weight: 500;
-  color: #e5e5e5;
+  color: var(--text);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -274,46 +302,105 @@
 }
 
 .viewer-title-input {
-  height: 28px;
+  font-family: var(--font-heading);
+  height: var(--control-height);
   width: 200px;
   min-width: 100px;
   padding: 0 8px;
-  border: 1px solid #60a5fa;
-  border-radius: 4px;
-  background-color: #141414;
-  color: #e5e5e5;
-  font-size: 13px;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg);
+  color: var(--text);
+  font-size: var(--text-sm);
   font-weight: 500;
   outline: none;
 }
 
+/* Page navigation is one segmented control: [ ‹ | 1 / 4 | › ].
+   The group carries the border; the segments inside are borderless. */
 .viewer-page-nav {
   flex: 0 0 auto;
+  height: var(--control-height);
+  display: flex;
+  align-items: stretch;
+  border: 1px solid var(--border-input);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg);
+  overflow: hidden;
+}
+
+.viewer-page-nav:focus-within {
+  border-color: var(--accent);
+}
+
+.viewer-page-step {
+  width: var(--control-height);
+  padding: 0;
+  border: none;
+  background-color: var(--surface-raised);
+  color: var(--text);
+  cursor: pointer;
   display: flex;
   align-items: center;
-  gap: 6px;
+  justify-content: center;
+}
+
+.viewer-page-step:first-child {
+  border-right: 1px solid var(--border);
+}
+
+.viewer-page-step:last-child {
+  border-left: 1px solid var(--border);
+}
+
+.viewer-page-step > .icon {
+  width: 16px;
+  height: 16px;
+}
+
+.viewer-page-step:hover:not(:disabled) {
+  background-color: var(--surface-hover);
+}
+
+.viewer-page-step:disabled {
+  cursor: not-allowed;
+}
+
+.viewer-page-step:disabled > .icon {
+  opacity: 0.45;
+}
+
+/* Inside the group the focus ring would be clipped; the group border shows focus. */
+.viewer-page-step:focus-visible {
+  outline: none;
+  background-color: var(--surface-hover);
+}
+
+.viewer-page-field {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 10px;
+  font-size: var(--text-sm);
+  font-variant-numeric: lining-nums tabular-nums;
+  cursor: text;
 }
 
 .viewer-page-input {
-  width: 46px;
-  height: 28px;
-  padding: 0 6px;
-  border: 1px solid #333333;
-  border-radius: 4px;
-  background-color: #141414;
-  color: #e5e5e5;
-  font-size: 13px;
-  text-align: center;
-}
-
-.viewer-page-input:focus {
+  /* width is set inline to the page count's digit count, in ch */
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  text-align: right;
+  font-variant-numeric: inherit;
   outline: none;
-  border-color: #60a5fa;
 }
 
 .viewer-page-total {
-  font-size: 13px;
-  color: #8c8c8c;
+  color: var(--text-muted);
+  white-space: nowrap;
+  user-select: none;
 }
 
 .viewer-controls {
@@ -323,25 +410,15 @@
   gap: 6px;
 }
 
-.viewer-btn-primary {
-  border-color: #2563eb;
-  background-color: #2563eb;
-  color: #ffffff;
-}
-
-.viewer-btn-primary:hover:not(:disabled) {
-  background-color: #1d4ed8;
-}
-
 .viewer-btn {
-  height: 28px;
-  min-width: 28px;
+  height: var(--control-height);
+  min-width: var(--control-height);
   padding: 0 8px;
-  border: 1px solid #333333;
-  border-radius: 4px;
-  background-color: #222222;
-  color: #e5e5e5;
-  font-size: 13px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background-color: var(--surface-raised);
+  color: var(--text);
+  font-size: var(--text-sm);
   cursor: pointer;
   display: flex;
   align-items: center;
@@ -349,12 +426,35 @@
 }
 
 .viewer-btn:hover:not(:disabled) {
-  background-color: #2e2e2e;
+  background-color: var(--surface-hover);
 }
 
 .viewer-btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+
+/* Must come after .viewer-btn so its colours win. */
+.viewer-btn-primary {
+  border-color: var(--accent-solid);
+  background-color: var(--accent-solid);
+  color: var(--on-accent);
+}
+
+.viewer-btn-primary:hover:not(:disabled) {
+  background-color: var(--accent-solid-hover);
+}
+
+/* Destructive confirm. Replaces the primary button in a confirm dialog. */
+.viewer-btn-danger {
+  border-color: var(--danger-solid);
+  background-color: var(--danger-solid);
+  color: var(--on-danger);
+}
+
+.viewer-btn-danger:hover:not(:disabled) {
+  border-color: var(--danger-solid-hover);
+  background-color: var(--danger-solid-hover);
 }
 
 .viewer-zoom-dropdown {
@@ -370,7 +470,7 @@
   width: 14px;
   height: 14px;
   display: block;
-  color: #b3b3b3;
+  color: var(--text-muted);
   transition: transform 0.12s ease;
 }
 
@@ -383,15 +483,15 @@
   top: calc(100% + 6px);
   right: 0;
   width: 112px;
-  background-color: #1f1f1f;
-  border: 1px solid #333333;
-  border-radius: 6px;
+  background-color: var(--surface-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
   padding: 4px;
   display: flex;
   flex-direction: column;
   gap: 4px;
   z-index: 20;
-  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.45);
+  box-shadow: var(--shadow-popover);
 }
 
 .viewer-zoom-input-row {
@@ -404,28 +504,28 @@
 .viewer-zoom-input {
   flex: 1;
   min-width: 0;
-  height: 28px;
+  height: var(--control-height);
   padding: 0 8px;
-  border: 1px solid #333333;
-  border-radius: 4px;
-  background-color: #141414;
-  color: #e5e5e5;
-  font-size: 13px;
+  border: 1px solid var(--border-input);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg);
+  color: var(--text);
+  font-size: var(--text-sm);
 }
 
 .viewer-zoom-input:focus {
   outline: none;
-  border-color: #60a5fa;
+  border-color: var(--accent);
 }
 
 .viewer-zoom-unit {
-  font-size: 13px;
-  color: #8c8c8c;
+  font-size: var(--text-sm);
+  color: var(--text-muted);
 }
 
 .viewer-zoom-divider {
   height: 1px;
-  background-color: #2e2e2e;
+  background-color: var(--surface-hover);
   margin: 2px 0;
 }
 
@@ -433,17 +533,17 @@
   width: 100%;
   padding: 5px 7px;
   border: none;
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   background-color: transparent;
-  color: #e5e5e5;
-  font-size: 12.5px;
+  color: var(--text);
+  font-size: var(--text-xs);
   text-align: left;
   white-space: nowrap;
   cursor: pointer;
 }
 
 .viewer-zoom-option:hover {
-  background-color: #2e2e2e;
+  background-color: var(--surface-hover);
 }
 
 .viewer-viewport {
@@ -469,8 +569,10 @@
 
 .viewer-page {
   position: relative;
-  background-color: #ffffff;
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
+  /* Lets the remove button size itself from the page width (cqi). */
+  container-type: inline-size;
+  background-color: var(--page);
+  box-shadow: var(--shadow-page);
   flex: 0 0 auto;
 }
 
@@ -487,7 +589,7 @@
 
 .edit-mask {
   position: absolute;
-  background-color: #ffffff;
+  background-color: var(--page);
   pointer-events: none;
 }
 
@@ -500,13 +602,13 @@
 }
 
 .edit-box:hover {
-  border-color: rgba(96, 165, 250, 0.75);
-  background-color: rgba(59, 130, 246, 0.06);
+  border-color: color-mix(in srgb, var(--edit) 75%, transparent);
+  background-color: color-mix(in srgb, var(--edit) 6%, transparent);
 }
 
 .edit-box-selected {
-  border: 1px solid #3b82f6;
-  background-color: rgba(59, 130, 246, 0.08);
+  border: 1px solid var(--edit);
+  background-color: color-mix(in srgb, var(--edit) 8%, transparent);
   z-index: 2;
 }
 
@@ -523,7 +625,7 @@
   line-height: 1.1;
   white-space: pre;
   pointer-events: none;
-  font-family: Helvetica, Arial, sans-serif;
+  font-family: var(--font-page);
 }
 
 .edit-text-input {
@@ -531,35 +633,19 @@
   height: 100%;
   min-width: 60px;
   padding: 0 2px;
-  border: 1px solid #3b82f6;
-  background-color: #ffffff;
-  font-family: Helvetica, Arial, sans-serif;
+  border: 1px solid var(--edit);
+  background-color: var(--page);
+  font-family: var(--font-page);
   line-height: 1.1;
   outline: none;
 }
 
+/* Same x chip as .tile-remove (grey, purple on hover); only the position
+   differs: it straddles the selected box's top-right corner. */
 .edit-box-delete {
-  position: absolute;
-  top: -10px;
-  right: -10px;
-  width: 20px;
-  height: 20px;
-  padding: 0;
-  border: 1px solid #1e293b;
-  border-radius: 50%;
-  background-color: #ef4444;
-  color: #ffffff;
-  font-size: 13px;
-  line-height: 1;
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  top: -9px;
+  right: -9px;
   z-index: 3;
-}
-
-.edit-box-delete:hover {
-  background-color: #dc2626;
 }
 
 .edit-box-resize {
@@ -568,18 +654,18 @@
   bottom: -5px;
   width: 10px;
   height: 10px;
-  border: 1px solid #ffffff;
+  border: 1px solid var(--page);
   border-radius: 2px;
-  background-color: #3b82f6;
+  background-color: var(--edit);
   cursor: nwse-resize;
   z-index: 3;
 }
 
 .viewer-add-page {
   flex: 0 0 auto;
-  border: 2px dashed #404040;
+  border: 2px dashed var(--border);
   background-color: transparent;
-  color: #8c8c8c;
+  color: var(--text-muted);
   padding: 0;
   cursor: pointer;
   display: flex;
@@ -589,9 +675,9 @@
 }
 
 .viewer-add-page:hover:not(:disabled) {
-  border-color: #60a5fa;
-  background-color: #1a1a1a;
-  color: #e5e5e5;
+  border-color: var(--accent);
+  background-color: var(--surface);
+  color: var(--text);
 }
 
 .viewer-add-page:disabled {
@@ -607,15 +693,15 @@
 .viewer-status {
   padding: 32px;
   text-align: center;
-  color: #8c8c8c;
-  font-size: 14px;
+  color: var(--text-muted);
+  font-size: var(--text-md);
 }
 
 .tool-sidebar {
   width: 60px;
   flex: 0 0 60px;
-  background-color: #1a1a1a;
-  border-left: 1px solid #2e2e2e;
+  background-color: var(--surface);
+  border-left: 1px solid var(--border-subtle);
   padding: 10px 8px;
   display: flex;
   flex-direction: column;
@@ -632,10 +718,10 @@
   width: 100%;
   aspect-ratio: 1 / 1;
   padding: 0;
-  border: 1px solid #333333;
-  border-radius: 6px;
-  background-color: #222222;
-  color: #e5e5e5;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background-color: var(--surface-raised);
+  color: var(--text);
   cursor: pointer;
   display: flex;
   align-items: center;
@@ -643,12 +729,11 @@
 }
 
 .tool-button:hover:not(:disabled) {
-  background-color: #2e2e2e;
-  border-color: #4a4a4a;
+  background-color: var(--surface-hover);
 }
 
 .tool-button:disabled {
-  opacity: 0.4;
+  opacity: 0.45;
   cursor: not-allowed;
 }
 
@@ -663,7 +748,7 @@
   padding-top: 8px;
 }
 
-.info-backdrop {
+.modal-backdrop {
   position: fixed;
   inset: 0;
   z-index: 120;
@@ -676,100 +761,143 @@
 }
 
 .info-modal {
-  width: min(90vw, 960px);
-  max-width: 960px;
-  container-type: inline-size;
-  background-color: #1a1a1a;
-  border: 1px solid #333333;
-  border-radius: 12px;
-  padding: clamp(24px, 3.8cqi, 38px);
-  box-shadow: 0 16px 32px rgba(0, 0, 0, 0.55);
+  max-width: 100%;
+  max-height: 100%;
+  overflow-y: auto;
+  background-color: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 32px;
+  box-shadow: var(--shadow-modal);
   display: flex;
   flex-direction: column;
-  gap: clamp(18px, 2.8cqi, 28px);
+  gap: 24px;
 }
 
 .info-title {
   margin: 0;
-  font-size: clamp(20px, 2.6cqi, 26px);
+  font-family: var(--font-heading);
+  font-size: 24px;
   font-weight: 600;
-  color: #f5f5f5;
-}
-
-.info-grid {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: clamp(14px, 2.2cqi, 22px);
+  color: var(--text);
 }
 
 .info-card {
-  background-color: #141414;
-  border: 1px solid #2e2e2e;
-  border-radius: 8px;
-  padding: clamp(18px, 2.6cqi, 28px);
+  gap: 10px;
+  padding: 18px;
+}
+
+/* Icon + title, closed by a 2px rule. */
+.info-card-header {
   display: flex;
-  flex-direction: column;
-  gap: clamp(10px, 1.4cqi, 14px);
+  align-items: center;
+  gap: 12px;
+  padding-bottom: 10px;
+  border-bottom: 2px solid var(--border);
 }
 
 .info-card-icon {
-  width: clamp(32px, 4.2cqi, 44px);
-  height: clamp(32px, 4.2cqi, 44px);
-  color: #60a5fa;
-  display: block;
+  width: 32px;
+  height: 32px;
+  color: var(--accent);
+}
+
+.info-card-icon svg {
+  stroke-width: 1.75;
 }
 
 .info-card-title {
   margin: 0;
-  font-size: clamp(15px, 1.9cqi, 19px);
+  font-family: var(--font-heading);
+  font-size: 17px;
   font-weight: 600;
-  color: #f5f5f5;
+  line-height: 1.3;
+  color: var(--text);
 }
 
 .info-card-text {
   margin: 0;
-  font-size: clamp(13px, 1.6cqi, 16px);
+  font-size: var(--text-sm);
   line-height: 1.5;
-  color: #b3b3b3;
-}
-
-.info-footer {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 12px;
+  color: var(--text-muted);
 }
 
 .info-storage {
   margin: auto 0 0;
-  padding: 6px 10px;
-  border: 1px solid #2e2e2e;
-  border-radius: 6px;
-  background-color: #1a1a1a;
-  font-size: clamp(12px, 1.4cqi, 14px);
-  color: #a3a3a3;
-  align-self: flex-start;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Key list: every key combo sits in the same fixed-width box, rows split
+   by 1px rules, so the actions line up regardless of key length. */
+.info-keys {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  font-size: var(--text-sm);
+  color: var(--text);
+}
+
+/* Keys sit right-aligned in the left half, actions left-aligned in the
+   right half, so both columns meet at the centre line. */
+.info-keys li {
+  height: 30px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  align-items: center;
+  column-gap: 16px;
+}
+
+/* --border, not --border-subtle: subtle is the same grey as the card. */
+.info-keys li + li {
+  border-top: 1px solid var(--border);
+}
+
+.info-keys-combo {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 4px;
+}
+
+.info-keys-plus {
+  width: 12px;
+  height: 12px;
+  color: var(--text-muted);
+}
+
+kbd {
+  height: 22px;
+  min-width: 26px;
+  padding: 0 7px;
+  border: 1px solid var(--border);
+  border-bottom-width: 2px;
+  border-radius: var(--radius-sm);
+  background-color: var(--bg);
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: inherit;
+  font-size: var(--text-xs);
+  line-height: 1;
+}
+
+kbd > .icon {
+  width: 13px;
+  height: 13px;
+}
+
+.info-footer {
+  display: flex;
+  justify-content: flex-end;
 }
 
 .info-close {
-  padding: 10px 22px;
-  border: 1px solid #2563eb;
-  border-radius: 6px;
-  background-color: #2563eb;
-  color: #ffffff;
-  font-size: 14px;
-  font-weight: 500;
-  cursor: pointer;
-}
-
-.info-close:hover {
-  background-color: #1d4ed8;
-}
-
-@media (max-width: 680px) {
-  .info-grid {
-    grid-template-columns: 1fr;
-  }
+  padding: 0 18px;
 }
 
 .drop-overlay {
@@ -785,8 +913,8 @@
 
 .drop-overlay-frame {
   flex: 1;
-  border: 2px dashed rgba(96, 165, 250, 0.85);
-  border-radius: 12px;
+  border: 2px dashed color-mix(in srgb, var(--accent) 85%, transparent);
+  border-radius: var(--radius-lg);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -797,15 +925,16 @@
 .drop-overlay-arrow {
   width: 44px;
   height: 44px;
-  color: #93c5fd;
+  color: var(--accent);
   animation: drop-arrow-bob 1.2s ease-in-out infinite;
 }
 
 .drop-overlay-text {
+  font-family: var(--font-heading);
   margin: 0;
-  font-size: 20px;
+  font-size: var(--text-lg);
   font-weight: 600;
-  color: #f5f5f5;
+  color: var(--text);
 }
 
 @keyframes drop-arrow-bob {
@@ -816,4 +945,343 @@
   50% {
     transform: translateY(8px);
   }
+}
+
+/* Icon sizing per context. Icons are 1em by default (see index.css). */
+.viewer-btn > .icon {
+  width: 16px;
+  height: 16px;
+}
+
+.viewer-add-page-pending {
+  font-size: var(--text-md);
+}
+
+/* ---------- Cards ----------
+   Fixed sizes only (tokens in index.css). Content never resizes a card. */
+
+.card {
+  box-sizing: border-box;
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  padding: 16px;
+  overflow: hidden;
+  background-color: var(--surface-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.card-mini {
+  width: var(--card-mini-w);
+  height: var(--card-mini-h);
+  padding: 16px;
+}
+
+.card-mini-wide {
+  width: var(--card-mini-wide-w);
+  height: var(--card-mini-h);
+  padding: 16px;
+}
+
+.card-sm {
+  width: var(--card-sm-w);
+  height: var(--card-sm-h);
+  padding: 12px;
+}
+
+.card-md {
+  width: var(--card-md-w);
+  height: var(--card-md-h);
+}
+
+.card-lg {
+  width: var(--card-lg-w);
+  height: var(--card-lg-h);
+}
+
+.card-tall {
+  width: var(--card-md-w);
+  height: var(--card-lg-h);
+}
+
+.card-wide {
+  width: var(--card-lg-w);
+  height: var(--card-md-h);
+}
+
+.card-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--card-gap);
+}
+
+/* ---------- Settings controls ---------- */
+
+.setting-label {
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}
+
+label.setting-label {
+  cursor: pointer;
+}
+
+/* Segmented radio group: same one-box pattern as the page navigation. */
+.segmented {
+  flex: 0 0 auto;
+  height: var(--control-height);
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg);
+  overflow: hidden;
+}
+
+.segmented-option {
+  position: relative;
+  display: flex;
+  align-items: center;
+  padding: 0 10px;
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.segmented-compact .segmented-option {
+  padding: 0 7px;
+  font-size: var(--text-xs);
+}
+
+.segmented-option + .segmented-option {
+  border-left: 1px solid var(--border);
+}
+
+.segmented-option:hover {
+  color: var(--text);
+  background-color: var(--surface);
+}
+
+.segmented-option:has(input:checked) {
+  color: var(--text);
+  background-color: var(--surface-hover);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.segmented-option:has(input:focus-visible) {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+/* Switch: square-cornered to match the controls, not a pill. */
+.switch {
+  position: relative;
+  flex: 0 0 auto;
+  display: inline-flex;
+}
+
+.switch-input {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.switch-track {
+  width: 32px;
+  height: 18px;
+  padding: 2px;
+  border: 1px solid var(--border-input);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg);
+  display: flex;
+  align-items: center;
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+  pointer-events: none;
+}
+
+.switch-thumb {
+  width: 12px;
+  height: 12px;
+  border-radius: 2px;
+  background-color: var(--text-muted);
+  transition: transform 0.12s ease, background-color 0.12s ease;
+}
+
+.switch-input:checked + .switch-track {
+  border-color: var(--accent-solid);
+  background-color: var(--accent-solid);
+}
+
+.switch-input:checked + .switch-track .switch-thumb {
+  transform: translateX(14px);
+  background-color: var(--on-accent);
+}
+
+.switch-input:focus-visible + .switch-track {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.range-input {
+  flex: 1;
+  min-width: 0;
+  height: var(--control-height);
+  padding: 0 8px;
+  border: 1px solid var(--border-input);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg);
+  color: var(--text);
+  font-size: var(--text-sm);
+}
+
+.range-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.range-input[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+
+.range-input::placeholder {
+  color: var(--text-muted);
+}
+
+.field-error {
+  color: var(--danger);
+}
+
+/* ---------- Download card ----------
+   A medium card anchored to the left of the Download button. */
+
+.download-card {
+  position: fixed;
+  z-index: 30;
+  gap: 12px;
+  box-shadow: var(--shadow-popover);
+}
+
+.download-fields {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.download-row {
+  min-height: var(--control-height);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.download-row .setting-label {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.download-fields:disabled .segmented-option,
+.download-fields:disabled .switch,
+.download-fields:disabled label.setting-label {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.download-footer {
+  margin-top: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.download-status {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.download-status.field-error {
+  color: var(--danger);
+}
+
+.download-submit {
+  padding: 0 14px;
+}
+
+.tool-button-active {
+  border-color: var(--accent);
+}
+
+/* Page remove button: above the edit overlay, never scaled with zoom. */
+/* Scales with the page (3.5% of its width, 16-26px) and overhangs the
+   corner by ~18%, like the sidebar thumbnail's x. */
+.viewer-page-remove {
+  --remove-size: clamp(16px, 3.5cqi, 26px);
+  z-index: 6;
+  width: var(--remove-size);
+  height: var(--remove-size);
+  top: calc(var(--remove-size) * -0.18);
+  right: calc(var(--remove-size) * -0.18);
+}
+
+.tile-remove:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* ---------- Confirm dialog ---------- */
+
+/* Anchored beside the control that asked, like the download card. */
+.confirm-card {
+  position: fixed;
+  z-index: 30;
+  gap: 6px;
+  background-color: var(--surface);
+  box-shadow: var(--shadow-popover);
+}
+
+.confirm-title {
+  margin: 0;
+  font-family: var(--font-heading);
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--text);
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.confirm-message {
+  margin: 0;
+  font-size: var(--text-xs);
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.confirm-actions {
+  margin-top: auto;
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.confirm-btn {
+  padding: 0 14px;
 }

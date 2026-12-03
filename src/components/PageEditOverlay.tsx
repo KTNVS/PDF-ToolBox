@@ -1,3 +1,4 @@
+import { Icon } from "./Icon";
 import {
   useEffect,
   useRef,
@@ -265,7 +266,7 @@ export function PageEditOverlay({
             {isSelected && (
               <button
                 type="button"
-                className="edit-box-delete"
+                className="tile-remove edit-box-delete"
                 onPointerDown={(event) => event.stopPropagation()}
                 onClick={(event) => {
                   event.stopPropagation();
@@ -274,7 +275,7 @@ export function PageEditOverlay({
                 }}
                 aria-label="Delete element"
               >
-                ×
+                <Icon name="close" />
               </button>
             )}
 

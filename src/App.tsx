@@ -6,6 +6,7 @@ import {
   type ChangeEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
+import { useConfirm } from "./components/ConfirmDialog";
 import { DropOverlay } from "./components/DropOverlay";
 import { InfoModal } from "./components/InfoModal";
 import { PdfSidebar } from "./components/PdfSidebar";
@@ -16,6 +17,7 @@ import {
   appendBlankPageToPdf,
   createEmptyPdfFile,
   createLoadedPdf,
+  deletePageFromPdf,
   isPdfFile,
 } from "./utils/pdf";
 import {
@@ -102,6 +104,16 @@ function getInitialSidebarWidth(): number {
   return DEFAULT_SIDEBAR_WIDTH;
 }
 
+/** Shortens long names in the middle so the start and extension stay visible. */
+function middleTruncate(text: string, max: number): string {
+  if (text.length <= max) {
+    return text;
+  }
+  const keep = max - 1;
+  const head = Math.ceil(keep * 0.55);
+  return `${text.slice(0, head)}…${text.slice(text.length - (keep - head))}`;
+}
+
 function hasFiles(event: DragEvent): boolean {
   return Array.from(event.dataTransfer?.types ?? []).includes("Files");
 }
@@ -120,6 +132,7 @@ function getNextUntitledName(existing: LoadedPdf[]): string {
 }
 
 function App() {
+  const confirm = useConfirm();
   const [pdfs, setPdfs] = useState<LoadedPdf[]>([]);
   const [selectedPdfId, setSelectedPdfId] = useState<string | null>(null);
   const [rejectedFiles, setRejectedFiles] = useState<string[]>([]);
@@ -490,6 +503,43 @@ function App() {
     [persistTask]
   );
 
+  const handleDeletePage = useCallback(
+    async (pdfId: string, pageNumber: number) => {
+      const target = pdfsRef.current.find((item) => item.id === pdfId);
+      if (!target) {
+        return;
+      }
+
+      const result = await deletePageFromPdf(target.file, pageNumber);
+      // Page 1 is the thumbnail; any change to it needs a new one.
+      const thumbnailUrl =
+        pageNumber === 1
+          ? (await createLoadedPdf(result.file)).thumbnailUrl
+          : target.thumbnailUrl;
+
+      setPdfs((prev) =>
+        prev.map((item) =>
+          item.id === pdfId
+            ? {
+                ...item,
+                file: result.file,
+                pageCount: result.pageCount,
+                thumbnailUrl,
+              }
+            : item
+        )
+      );
+
+      void persistTask(
+        updateStoredPdf(pdfId, {
+          blob: result.file,
+          pageCount: result.pageCount,
+        })
+      );
+    },
+    [persistTask]
+  );
+
   const handleReplacePdfFile = useCallback(
     async (pdfId: string, updatedFile: File, editedPageNumber?: number) => {
       let nextThumbnailUrl: string | null = null;
@@ -533,12 +583,27 @@ function App() {
   );
 
   const handleRemove = useCallback(
-    (id: string) => {
+    async (id: string, anchor: HTMLElement) => {
+      const target = pdfsRef.current.find((pdf) => pdf.id === id);
+      if (!target) {
+        return;
+      }
+      const confirmed = await confirm({
+        title: `Remove ${middleTruncate(target.name, 24)}?`,
+        fullTitle: `Remove ${target.name}?`,
+        message: "Your original file isn't affected.",
+        confirmLabel: "Remove",
+        size: "mini-wide",
+        anchor,
+      });
+      if (!confirmed) {
+        return;
+      }
       setPdfs((prev) => prev.filter((pdf) => pdf.id !== id));
       setSelectedPdfId((prev) => (prev === id ? null : prev));
       void persistTask(deleteStoredPdf(id));
     },
-    [persistTask]
+    [confirm, persistTask]
   );
 
   const handleDismissError = useCallback(() => {
@@ -560,23 +625,6 @@ function App() {
 
   const selectedPdf = pdfs.find((pdf) => pdf.id === selectedPdfId) ?? null;
   const totalBytes = pdfs.reduce((sum, pdf) => sum + pdf.file.size, 0);
-
-  const handleDownloadPdf = useCallback(() => {
-    if (!selectedPdf) {
-      return;
-    }
-
-    const url = URL.createObjectURL(selectedPdf.file);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = selectedPdf.name;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    window.setTimeout(() => {
-      URL.revokeObjectURL(url);
-    }, 1000);
-  }, [selectedPdf]);
 
   const handlePrintPdf = useCallback(() => {
     if (!selectedPdf) {
@@ -688,6 +736,9 @@ function App() {
             onAppendPage={(width, height) =>
               handleAppendPage(selectedPdf.id, width, height)
             }
+            onDeletePage={(pageNumber) =>
+              handleDeletePage(selectedPdf.id, pageNumber)
+            }
             onReplacePdfFile={(updatedFile, editedPageNumber) =>
               handleReplacePdfFile(selectedPdf.id, updatedFile, editedPageNumber)
             }
@@ -697,8 +748,7 @@ function App() {
       </main>
 
       <ToolSidebar
-        disabled={!selectedPdf}
-        onDownload={handleDownloadPdf}
+        pdf={selectedPdf}
         onPrint={handlePrintPdf}
         onOpenInfo={() => setIsInfoOpen(true)}
       />

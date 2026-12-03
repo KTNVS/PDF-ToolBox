@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { Icon } from "./Icon";
 
 interface InfoModalProps {
   open: boolean;
@@ -48,7 +49,7 @@ export function InfoModal({
 
   return (
     <div
-      className="info-backdrop"
+      className="modal-backdrop"
       onClick={(event) => {
         if (event.target === event.currentTarget) {
           onClose();
@@ -63,75 +64,75 @@ export function InfoModal({
           PDF ToolBox
         </h2>
 
-        <div className="info-grid">
-          <div className="info-card">
-            <svg
-              className="info-card-icon"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.8"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-            >
-              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-              <path d="m9 12 2 2 4-4" />
-            </svg>
-            <h3 className="info-card-title">Private by Design</h3>
+        <div className="card-row">
+          <section className="card card-md info-card">
+            <header className="info-card-header">
+              <Icon name="shield-check" className="info-card-icon" />
+              <h3 className="info-card-title">Private by design</h3>
+            </header>
             <p className="info-card-text">
               Everything runs in your browser. Files are never uploaded.
             </p>
-          </div>
+          </section>
 
-          <div className="info-card">
-            <svg
-              className="info-card-icon"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.8"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-            >
-              <ellipse cx="12" cy="5" rx="9" ry="3" />
-              <path d="M3 5v14c0 1.66 4.03 3 9 3s9-1.34 9-3V5" />
-              <path d="M3 12c0 1.66 4.03 3 9 3s9-1.34 9-3" />
-            </svg>
-            <h3 className="info-card-title">Saved Locally</h3>
+          <section className="card card-md info-card">
+            <header className="info-card-header">
+              <Icon name="database" className="info-card-icon" />
+              <h3 className="info-card-title">Saved locally</h3>
+            </header>
             <p className="info-card-text">
-              PDFs stay saved between visits. Close with × to free space.
+              PDFs stay between visits. Remove one from the sidebar to free
+              space.
             </p>
             <p className="info-storage">
-              {formatBytes(totalBytes)} ({pdfCount}{" "}
-              {pdfCount === 1 ? "PDF" : "PDFs"})
+              {formatBytes(totalBytes)} · {pdfCount}{" "}
+              {pdfCount === 1 ? "PDF" : "PDFs"}
             </p>
-          </div>
+          </section>
 
-          <div className="info-card">
-            <svg
-              className="info-card-icon"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.8"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-            >
-              <path d="M4 4l7 16 2.5-6.5L20 11 4 4z" />
-            </svg>
-            <h3 className="info-card-title">Quick Controls</h3>
-            <p className="info-card-text">
-              Left-click edits, right-drag pans, Ctrl + scroll zooms, ← / →
-              steps pages.
-            </p>
-          </div>
+          <section className="card card-md info-card">
+            <header className="info-card-header">
+              <Icon name="cursor" className="info-card-icon" />
+              <h3 className="info-card-title">Controls</h3>
+            </header>
+            <ul className="info-keys">
+              <li>
+                <span className="info-keys-combo">
+                  <kbd>Click</kbd>
+                </span>
+                <span>Edit</span>
+              </li>
+              <li>
+                <span className="info-keys-combo">
+                  <kbd>Right-drag</kbd>
+                </span>
+                <span>Pan</span>
+              </li>
+              <li>
+                <span className="info-keys-combo">
+                  <kbd>Ctrl</kbd>
+                  <Icon name="plus" className="info-keys-plus" />
+                  <kbd>Scroll</kbd>
+                </span>
+                <span>Zoom</span>
+              </li>
+              <li>
+                <span className="info-keys-combo">
+                  <kbd aria-label="Left arrow">
+                    <Icon name="arrow-left" />
+                  </kbd>
+                  <kbd aria-label="Right arrow">
+                    <Icon name="arrow-right" />
+                  </kbd>
+                </span>
+                <span>Page</span>
+              </li>
+            </ul>
+          </section>
         </div>
 
         <div className="info-footer">
-          <button type="button" className="info-close" onClick={onClose}>
+          <button type="button" className="viewer-btn viewer-btn-primary info-close" onClick={onClose}>
             Got it
           </button>
         </div>

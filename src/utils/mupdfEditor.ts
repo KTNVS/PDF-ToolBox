@@ -12,7 +12,7 @@ type MuPdfModule = typeof MuPdfNamespace;
 
 let mupdfPromise: Promise<MuPdfModule> | null = null;
 
-function getMuPdf(): Promise<MuPdfModule> {
+export function getMuPdf(): Promise<MuPdfModule> {
   if (!mupdfPromise) {
     mupdfPromise = import("mupdf");
   }

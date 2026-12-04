@@ -19,18 +19,26 @@ import {
   type DownloadProgress,
 } from "../utils/pdfDownload";
 import { parsePageRange } from "../utils/pageRange";
+import { buildDocxDownload } from "../utils/docxDownload";
+
+type Format = "pdf" | "docx";
+
+interface CardOptions extends DownloadOptions {
+  format: Format;
+}
 
 const STORAGE_KEY = "pdf-toolbox:download";
 const ANCHOR_GAP = 8;
 
-function loadOptions(): DownloadOptions {
+function loadOptions(): CardOptions {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) {
-      return DEFAULT_DOWNLOAD_OPTIONS;
+      return { ...DEFAULT_DOWNLOAD_OPTIONS, format: "pdf" };
     }
-    const parsed = JSON.parse(raw) as Partial<DownloadOptions>;
+    const parsed = JSON.parse(raw) as Partial<CardOptions>;
     return {
+      format: parsed.format === "docx" ? "docx" : "pdf",
       optimise:
         typeof parsed.optimise === "boolean"
           ? parsed.optimise
@@ -46,7 +54,7 @@ function loadOptions(): DownloadOptions {
       dpi: parsed.dpi === 300 ? 300 : 150,
     };
   } catch {
-    return DEFAULT_DOWNLOAD_OPTIONS;
+    return { ...DEFAULT_DOWNLOAD_OPTIONS, format: "pdf" };
   }
 }
 
@@ -102,6 +110,8 @@ export function DownloadCard({ pdf, anchorRef, onClose }: DownloadCardProps) {
   const abortRef = useRef<AbortController | null>(null);
   const pagesName = useId();
   const dpiName = useId();
+  const formatName = useId();
+  const isWord = options.format === "docx";
 
   const isWorking = progress !== null;
 
@@ -178,9 +188,9 @@ export function DownloadCard({ pdf, anchorRef, onClose }: DownloadCardProps) {
       ? selection.error
       : null;
 
-  const setOption = <K extends keyof DownloadOptions>(
+  const setOption = <K extends keyof CardOptions>(
     key: K,
-    value: DownloadOptions[K]
+    value: CardOptions[K]
   ) => setOptions((prev) => ({ ...prev, [key]: value }));
 
   const handleDownload = async () => {
@@ -193,12 +203,37 @@ export function DownloadCard({ pdf, anchorRef, onClose }: DownloadCardProps) {
     setProgress({ done: 0, total: selection.pages.length });
 
     try {
+      if (isWord) {
+        const blob = await buildDocxDownload({
+          file: pdf.file,
+          pages: selection.pages,
+          includeMetadata: !options.removeMetadata,
+          onProgress: (fraction) =>
+            setProgress({ done: Math.round(fraction * 100), total: 100 }),
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) {
+          return;
+        }
+        downloadBlob(
+          blob,
+          downloadFilename(pdf.name, selection.pages, pdf.pageCount, "docx")
+        );
+        abortRef.current = null;
+        onClose();
+        return;
+      }
       const blob = await buildPdfDownload({
         file: pdf.file,
         name: pdf.name,
         pageCount: pdf.pageCount,
         pages: selection.pages,
-        options,
+        options: {
+          optimise: options.optimise,
+          removeMetadata: options.removeMetadata,
+          flatten: options.flatten,
+          dpi: options.dpi,
+        },
         onProgress: setProgress,
         signal: controller.signal,
       });
@@ -222,6 +257,8 @@ export function DownloadCard({ pdf, anchorRef, onClose }: DownloadCardProps) {
     status = rangeError;
   } else if (error) {
     status = error;
+  } else if (progress && isWord) {
+    status = `${progress.done}%`;
   } else if (progress && options.flatten && progress.done < progress.total) {
     status = `${progress.done + 1} / ${progress.total}`;
   }
@@ -230,7 +267,7 @@ export function DownloadCard({ pdf, anchorRef, onClose }: DownloadCardProps) {
   return (
     <div
       ref={cardRef}
-      className="card card-md download-card"
+      className="card card-tall download-card"
       role="dialog"
       aria-label="Download options"
       style={
@@ -240,6 +277,27 @@ export function DownloadCard({ pdf, anchorRef, onClose }: DownloadCardProps) {
       }
     >
       <fieldset className="download-fields" disabled={isWorking}>
+        <div className="download-row">
+          <div className="segmented" role="radiogroup" aria-label="Format">
+            {(
+              [
+                ["pdf", "PDF", "Portable Document Format"],
+                ["docx", "Word", "Editable Word document (.docx)"],
+              ] as const
+            ).map(([value, label, title]) => (
+              <label key={value} className="segmented-option" title={title}>
+                <input
+                  type="radio"
+                  className="visually-hidden"
+                  name={formatName}
+                  checked={options.format === value}
+                  onChange={() => setOption("format", value)}
+                />
+                {label}
+              </label>
+            ))}
+          </div>
+        </div>
         <div className="download-row">
           <div className="segmented" role="radiogroup" aria-label="Pages">
             <label className="segmented-option">
@@ -278,46 +336,50 @@ export function DownloadCard({ pdf, anchorRef, onClose }: DownloadCardProps) {
           )}
         </div>
 
-        <SwitchRow
-          label="Optimise size"
-          title="Removes duplicate data and compresses streams"
-          checked={options.optimise}
-          onChange={(value) => setOption("optimise", value)}
-        />
+        {!isWord && (
+          <SwitchRow
+            label="Optimise size"
+            title="Removes duplicate data and compresses streams"
+            checked={options.optimise}
+            onChange={(value) => setOption("optimise", value)}
+          />
+        )}
         <SwitchRow
           label="Strip metadata"
           title="Clears title, author and other document properties"
           checked={options.removeMetadata}
           onChange={(value) => setOption("removeMetadata", value)}
         />
-        <SwitchRow
-          label="Flatten pages"
-          title="Turns each page into an image. Text can't be selected or searched."
-          checked={options.flatten}
-          onChange={(value) => setOption("flatten", value)}
-        >
-          {options.flatten && (
-            <div
-              className="segmented segmented-compact"
-              role="radiogroup"
-              aria-label="Resolution (dpi)"
-              title="Resolution (dpi)"
-            >
-              {([150, 300] as const).map((dpi) => (
-                <label key={dpi} className="segmented-option">
-                  <input
-                    type="radio"
-                    className="visually-hidden"
-                    name={dpiName}
-                    checked={options.dpi === dpi}
-                    onChange={() => setOption("dpi", dpi)}
-                  />
-                  {dpi}
-                </label>
-              ))}
-            </div>
-          )}
-        </SwitchRow>
+        {!isWord && (
+          <SwitchRow
+            label="Flatten pages"
+            title="Turns each page into an image. Text can't be selected or searched."
+            checked={options.flatten}
+            onChange={(value) => setOption("flatten", value)}
+          >
+            {options.flatten && (
+              <div
+                className="segmented segmented-compact"
+                role="radiogroup"
+                aria-label="Resolution (dpi)"
+                title="Resolution (dpi)"
+              >
+                {([150, 300] as const).map((dpi) => (
+                  <label key={dpi} className="segmented-option">
+                    <input
+                      type="radio"
+                      className="visually-hidden"
+                      name={dpiName}
+                      checked={options.dpi === dpi}
+                      onChange={() => setOption("dpi", dpi)}
+                    />
+                    {dpi}
+                  </label>
+                ))}
+              </div>
+            )}
+          </SwitchRow>
+        )}
       </fieldset>
 
       <div className="download-footer">

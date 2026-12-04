@@ -9,4 +9,8 @@ export default defineConfig({
   build: {
     target: "esnext",
   },
+  // The Word export runs mupdf in a module worker, which needs ES output for its dynamic import.
+  worker: {
+    format: "es",
+  },
 });

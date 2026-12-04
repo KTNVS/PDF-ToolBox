@@ -1,0 +1,160 @@
+import type { ListDef, ListLevelDef, Paragraph } from "../doc.ts";
+import type { ParagraphMeta } from "./paragraphs.ts";
+import { styleOf, SYMBOL_PUA } from "./runs.ts";
+
+type Format = ListLevelDef["format"];
+
+interface ParsedMarker {
+  format: Format;
+  /** Level text with %1 for the number, e.g. "%1." */
+  pattern: string;
+  value: number;
+}
+
+function romanValue(s: string): number | null {
+  const map: Record<string, number> = { i: 1, v: 5, x: 10, l: 50, c: 100, d: 500, m: 1000 };
+  let total = 0;
+  const t = s.toLowerCase();
+  for (let i = 0; i < t.length; i++) {
+    const v = map[t[i]!];
+    const next = map[t[i + 1] ?? ""] ?? 0;
+    if (!v) return null;
+    total += v < next ? -v : v;
+  }
+  return total > 0 && total < 40 ? total : null;
+}
+
+/** Parses an enumerator; `letterContext` prefers letters over roman numerals for i/v/x. */
+function parseEnum(text: string, letterContext: boolean): ParsedMarker | null {
+  const m = /^(\()?([0-9]{1,3}|[a-zA-Z]{1,6})([.)])?$/.exec(text.replace(/\)$/, (s) => s)) ?? null;
+  if (!m) return null;
+  const open = m[1] === "(";
+  const body = m[2]!;
+  const close = m[3] ?? "";
+  if (open && close !== ")") return null;
+  if (!open && !close) return null;
+  const pattern = `${open ? "(" : ""}%1${close}`;
+  if (/^\d+$/.test(body)) return { format: "decimal", pattern, value: Number(body) };
+  const roman = /^[ivxlcdm]+$/i.test(body) ? romanValue(body) : null;
+  if (body.length === 1 && !(roman !== null && !letterContext && /[ivx]/i.test(body))) {
+    const lower = body === body.toLowerCase();
+    return { format: lower ? "lowerLetter" : "upperLetter", pattern, value: body.toLowerCase().charCodeAt(0) - 96 };
+  }
+  if (roman !== null) return { format: body === body.toLowerCase() ? "lowerRoman" : "upperRoman", pattern, value: roman };
+  return null;
+}
+
+const DEFAULT_BULLETS = ["•", "◦", "▪"];
+
+/**
+ * Turns runs of consecutive list paragraphs into Word lists. Paragraph indents stay exact
+ * (they override the level's), so the look is unchanged while numbering becomes live.
+ */
+export function assignLists(paragraphs: Paragraph[], meta: Map<Paragraph, ParagraphMeta>, lists: ListDef[], fallbackFont: string): void {
+  let i = 0;
+  while (i < paragraphs.length) {
+    const first = meta.get(paragraphs[i]!);
+    if (!first?.list) {
+      i++;
+      continue;
+    }
+    let j = i;
+    while (j < paragraphs.length && meta.get(paragraphs[j]!)?.list) j++;
+    convertGroup(paragraphs.slice(i, j), meta, lists, fallbackFont);
+    i = j;
+  }
+}
+
+function convertGroup(group: Paragraph[], meta: Map<Paragraph, ParagraphMeta>, lists: ListDef[], fallbackFont: string): void {
+  // Levels by marker position.
+  const xs: number[] = [];
+  for (const p of group) {
+    const x = meta.get(p)!.list!.markerX;
+    if (!xs.some((v) => Math.abs(v - x) < 4)) xs.push(x);
+  }
+  xs.sort((a, b) => a - b);
+  if (xs.length > 9) return;
+  const levelOf = (p: Paragraph) => xs.findIndex((v) => Math.abs(v - meta.get(p)!.list!.markerX) < 4);
+
+  let def: ListDef | null = null;
+  const expected: (number | null)[] = Array(9).fill(null);
+  const formats: (string | null)[] = Array(9).fill(null);
+
+  for (const p of group) {
+    const m = meta.get(p)!;
+    const marker = m.list!;
+    const level = levelOf(p);
+    const style = styleOf(marker.char, m.firstLine.baseline, fallbackFont);
+    let lvl: ListLevelDef;
+    let value = 1;
+    if (marker.kind === "bullet") {
+      const text = style.font === "Symbol" && SYMBOL_PUA[marker.text] ? SYMBOL_PUA[marker.text]! : marker.text;
+      lvl = { format: "bullet", text, start: 1, indent: 0, hanging: 0, font: style.font, size: style.size, color: style.color, bold: style.bold };
+    } else {
+      const parsed = parseEnum(marker.text, formats[level] === "lowerLetter" || formats[level] === "upperLetter");
+      if (!parsed) continue; // Not a simple enumerator: keep the literal marker.
+      value = parsed.value;
+      lvl = { format: parsed.format, text: parsed.pattern.replace("%1", `%${level + 1}`), start: value, indent: 0, hanging: 0, font: style.font, size: style.size, color: style.color, bold: style.bold };
+    }
+    const key = `${lvl.format}|${lvl.text}|${lvl.font}`;
+    // Start a new list when this level's kind changes or a number doesn't follow on.
+    const continues =
+      def !== null &&
+      formats[level] === key &&
+      (lvl.format === "bullet" || expected[level] === value || (expected[level] === null && def.levels[level]?.start === value));
+    const fresh = def !== null && formats[level] === null && !def.levels[level];
+    if (!continues && !fresh) {
+      def = { numId: lists.length + 1, levels: [] };
+      lists.push(def);
+      expected.fill(null);
+      formats.fill(null);
+    }
+    const d = def!;
+    if (!d.levels[level]) d.levels[level] = lvl;
+    formats[level] = key;
+    expected[level] = value + 1;
+    // Deeper levels restart under a new parent item (Word restarts them too).
+    for (let k = level + 1; k < 9; k++) expected[k] = null;
+    p.numbering = { numId: d.numId, level };
+    // Drop the literal marker and its tab; Word draws the label.
+    if (p.inlines[0]?.type === "text" && p.inlines[1]?.type === "tab") p.inlines.splice(0, 2);
+  }
+  // Fill missing levels so Word's indent/outdent commands have something to use.
+  for (const d of lists) {
+    for (let k = 0; k < 9; k++) {
+      if (!d.levels[k]) {
+        const prev = d.levels.slice(0, k).reverse().find(Boolean);
+        d.levels[k] = {
+          format: "bullet",
+          text: DEFAULT_BULLETS[k % 3]!,
+          start: 1,
+          indent: 0,
+          hanging: 0,
+          font: prev?.format === "bullet" ? prev.font : null,
+          size: null,
+          color: null,
+          bold: false,
+        };
+      }
+    }
+  }
+  // Level indents: from the paragraphs (Word uses them when an item changes level).
+  for (const p of group) {
+    if (!p.numbering) continue;
+    const d = lists[p.numbering.numId - 1]!;
+    const lvl = d.levels[p.numbering.level]!;
+    if (lvl.indent === 0) {
+      lvl.indent = p.indentLeft;
+      lvl.hanging = Math.max(0, -p.firstLine);
+    }
+  }
+  for (const d of lists) {
+    d.levels.forEach((lvl, k) => {
+      if (lvl.indent === 0) {
+        const prev = d.levels[k - 1];
+        lvl.indent = (prev?.indent ?? 0) + 18;
+        lvl.hanging = 18;
+      }
+    });
+  }
+}

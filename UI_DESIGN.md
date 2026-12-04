@@ -107,9 +107,9 @@ Cards come in seven fixed sizes (tokens in `index.css`, classes in `App.css`). *
 | Mini | `.card-mini` | 240 × 112 | Short anchored popovers: a one-line title and two buttons (page delete confirm) |
 | Mini wide | `.card-mini-wide` | 360 × 112 | Mini height, 1.5 × mini width. A popover that names a file and adds one note (PDF remove confirm) |
 | Small | `.card-sm` | 112 × 96 | Icon + one word. Too small for any controls. |
-| Medium | `.card-md` | 256 × 224 | Help page cards, and the download card (four rows of settings plus a button) |
+| Medium | `.card-md` | 256 × 224 | Help page cards |
 | Large | `.card-lg` | 608 × 320 | Width is exactly five small cards plus four gaps |
-| Tall | `.card-tall` | 256 × 320 | Medium width, large height |
+| Tall | `.card-tall` | 256 × 320 | Medium width, large height. The download card (format, pages, three PDF settings and a button) |
 | Wide | `.card-wide` | 608 × 224 | Large width, medium height |
 
 **There are exactly seven sizes.** If something doesn't fit any of them, change its content or layout. Never give one element a custom size. New sizes are added only when the user asks for one: mini and mini wide were added that way. The values can be retuned together, as long as these relationships hold:

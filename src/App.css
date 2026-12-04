@@ -1155,7 +1155,7 @@ label.setting-label {
 }
 
 /* ---------- Download card ----------
-   A medium card anchored to the left of the Download button. */
+   A tall card anchored to the left of the Download button. */
 
 .download-card {
   position: fixed;

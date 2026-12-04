@@ -1,0 +1,15 @@
+import { readFileSync } from "node:fs";
+import { loadMuPdf } from "../src/extract/mupdfLoader.ts";
+import { PdfSource } from "../src/extract/document.ts";
+import { buildLines } from "../src/layout/lines.ts";
+import { classify, dedupe } from "../src/layout/graphics.ts";
+import { buildMath } from "../src/layout/math.ts";
+const [file, pg, y0, y1] = process.argv.slice(2);
+const src = new PdfSource(await loadMuPdf(), new Uint8Array(readFileSync(file!)));
+const page = src.extractPage(Number(pg) - 1);
+const { lines } = buildLines(page.fragments);
+const pre = classify(dedupe(page.graphics), [0, 0, page.width, page.height]);
+const rules = pre.rules.filter((r) => r.orient === "h" && r.thickness <= 1.5).map((r) => ({ x0: r.from, x1: r.to, y: r.pos, sources: r.sources }));
+const show = (ls: typeof lines, tag: string) => { for (const l of ls) if (l.baseline > Number(y0) && l.baseline < Number(y1)) console.log(tag, l.baseline.toFixed(1), l.size.toFixed(1), l.bbox.map((v) => v.toFixed(0)).join(","), JSON.stringify(l.chars.map((c) => (c.math ? "[M]" : c.c)).join(""))); };
+show(lines, "before");
+show(buildMath(lines, rules).lines, "after ");

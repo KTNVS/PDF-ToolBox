@@ -1,0 +1,635 @@
+import type { Block, Drawing, Footnote, HeaderFooter, Paragraph, ParagraphStyleDef, Section, WordDocument } from "../doc.ts";
+import type { PdfSource } from "../extract/document.ts";
+import type { MuPdf } from "../extract/mupdfLoader.ts";
+import type { Fragment, GraphicItem, PageModel, PathItem, Rect } from "../model.ts";
+import { applyDecorations, applyLinks, vectorBullets } from "./decorations.ts";
+import { buildFigures, mergeDotRuns, textBoxForRotated, type FigureContext, type PlacedDrawing } from "./figures.ts";
+import { layoutFlow, type FlowItem } from "./flow.ts";
+import { mapFont, Metrics } from "./fonts.ts";
+import { area, intersect, median, overlapArea } from "./geom.ts";
+import { classify, dedupe } from "./graphics.ts";
+import { detectRepeated, insertPageFields } from "./headerFooter.ts";
+import { buildLines, type Line } from "./lines.ts";
+import type { FlowContext, ParagraphMeta } from "./paragraphs.ts";
+import { buildMath, setCmIsMath, type MathRule } from "./math.ts";
+import { detectFootnotes, type FoundNote } from "./footnotes.ts";
+import { joinAcrossPages } from "./pages.ts";
+import { detectTables, type TableRegion } from "./tables.ts";
+import { styleOf } from "./runs.ts";
+import { boxBottom, boxTop } from "./vertical.ts";
+
+export interface LayoutOptions {
+  onProgress?: (done: number, total: number) => void;
+  signal?: { throwIfAborted(): void };
+}
+
+interface PageAnalysis {
+  /** Footnotes moved out of the page flow, and where the footnote area ends. */
+  notes: FoundNote[];
+  noteBottom: number;
+  page: PageModel;
+  lines: Line[];
+  tables: TableRegion[];
+  drawings: PlacedDrawing[];
+  backgrounds: PlacedDrawing[];
+  rotated: Fragment[];
+  /** Lines removed as header/footer. */
+  hf: Set<Line>;
+}
+
+export function emptyParagraph(): Paragraph {
+  return {
+    type: "p",
+    styleId: null,
+    align: "left",
+    indentLeft: 0,
+    indentRight: 0,
+    firstLine: 0,
+    spaceBefore: 0,
+    spaceAfter: 0,
+    line: { rule: "auto", value: 1 },
+    tabs: [],
+    numbering: null,
+    keepNext: false,
+    keepLines: false,
+    pageBreakBefore: false,
+    shading: null,
+    borders: null,
+    outlineLevel: null,
+    bidi: false,
+    inlines: [],
+    markStyle: null,
+    section: null,
+  };
+}
+
+function hashBytes(data: Uint8Array): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < data.length; i++) {
+    h ^= data[i]!;
+    h = Math.imul(h, 0x01000193);
+  }
+  return `${(h >>> 0).toString(16)}-${data.length}`;
+}
+
+/** Most common value by weight. */
+function mode<T>(entries: Iterable<[T, number]>, fallback: T): T {
+  const m = new Map<T, number>();
+  let best = fallback;
+  let n = -1;
+  for (const [k, w] of entries) {
+    const v = (m.get(k) ?? 0) + w;
+    m.set(k, v);
+    if (v > n) [best, n] = [k, v];
+  }
+  return best;
+}
+
+export function layoutDocument(mupdf: MuPdf, src: PdfSource, indices: number[], options: LayoutOptions): WordDocument {
+  const metrics = new Metrics(mupdf);
+  const meta = src.meta();
+  const pageCount = indices.length;
+
+  // Pass 1: extract and analyse every page.
+  const pages: PageModel[] = [];
+  for (const index of indices) {
+    options.signal?.throwIfAborted();
+    pages.push(src.extractPage(index));
+    options.onProgress?.(pages.length, indices.length * 2);
+  }
+  const allLines = pages.map((p) => buildLines(p.fragments));
+
+  // Document statistics.
+  const sizeEntries: [number, number][] = [];
+  const fontEntries: [string, number][] = [];
+  const colorEntries: [string, number][] = [];
+  const ratios: number[] = [];
+  for (const { lines } of allLines) {
+    for (const l of lines) {
+      for (const c of l.chars) {
+        if (!c.c.trim()) continue;
+        sizeEntries.push([Math.round(c.size * 2) / 2, 1]);
+        fontEntries.push([mapFont(c.font).family, 1]);
+        colorEntries.push([c.color, 1]);
+      }
+    }
+    const sorted = [...lines].sort((a, b) => a.baseline - b.baseline);
+    for (let i = 1; i < sorted.length; i++) {
+      const a = sorted[i - 1]!;
+      const b = sorted[i]!;
+      if (Math.abs(a.size - b.size) > 0.3) continue;
+      const r = (b.baseline - a.baseline) / b.size;
+      if (r > 0.95 && r < 1.8 && Math.min(a.bbox[2], b.bbox[2]) > Math.max(a.bbox[0], b.bbox[0])) ratios.push(r);
+    }
+  }
+  const bodySize = mode(sizeEntries, 11);
+  // Papers set in Times with Computer Modern maths: CM text fonts there are maths only.
+  {
+    let cm = 0;
+    let all = 0;
+    for (const { lines } of allLines)
+      for (const l of lines)
+        for (const c of l.chars) {
+          if (!c.c.trim()) continue;
+          all++;
+          if (c.font.tex === "tx") cm++;
+        }
+    setCmIsMath(all > 0 && cm / all < 0.25);
+  }
+  const bodyFont = mode(fontEntries, "Arial");
+  const bodyColor = mode(colorEntries, "000000");
+  const lineRatio = ratios.length ? Math.min(1.6, Math.max(1.05, median(ratios))) : 1.2;
+
+  // Internal link targets.
+  const targets = new Set<number>();
+  for (const p of pages) for (const l of p.links) if (l.page !== null) targets.add(l.page);
+  const anchorName = (page: number) => (targets.has(page) && indices.includes(page) ? `page_${page + 1}` : null);
+
+  const paraMeta = new Map<Paragraph, ParagraphMeta>();
+  const runCtx = { metrics, fallbackFont: bodyFont, pageAnchor: anchorName };
+  const flowCtx: FlowContext = { run: runCtx, lineRatio, emptyParagraph, meta: paraMeta, lists: [] };
+
+  // Headers and footers.
+  const pageInfo = pages.map((p, i) => ({
+    lines: allLines[i]!.lines,
+    height: p.height,
+    shapes: p.graphics.filter((g) => g.kind === "path" && (g.fill || g.stroke)).map((g) => g.bbox),
+  }));
+  const header = detectRepeated(pageInfo, "top");
+  const footer = detectRepeated(pageInfo, "bottom");
+
+  const analyses: PageAnalysis[] = [];
+  let footnoteCount = 0;
+  pages.forEach((page, pi) => {
+    options.signal?.throwIfAborted();
+    const { lines: rawLines, rotated } = allLines[pi]!;
+    const hf = new Set<Line>([...(header?.perPage[pi] ?? []), ...(footer?.perPage[pi] ?? [])]);
+    let lines = rawLines.filter((l) => !hf.has(l));
+    // Footnotes leave the page flow; their marks in the body become references.
+    const fn = detectFootnotes(lines, page.graphics, page.height, bodySize);
+    if (fn) {
+      lines = lines.filter((l) => !fn.lines.has(l));
+      for (const n of fn.notes) {
+        n.refChars[0]!.footnote = { id: ++footnoteCount, mark: n.mark };
+        for (const c of n.refChars.slice(1)) c.footnoteRest = true;
+      }
+    }
+    const pageRect: Rect = [0, 0, page.width, page.height];
+
+    let graphics = dedupe(page.graphics).filter((g) => g !== fn?.separator);
+    // Scanned pages with an OCR text layer: keep the text, drop the page image.
+    const invisible = page.fragments.filter((f) => f.invisible).length;
+    if (invisible > 0 && invisible >= page.fragments.length * 0.5) {
+      graphics = graphics.filter((g) => !(g.kind === "image" && area(g.visible) > area(pageRect) * 0.5));
+    }
+    // Mathematics first: fraction bars and radical signs must not be read as underlines or rules.
+    {
+      const pre = classify(graphics, pageRect);
+      const mathRules: MathRule[] = pre.rules
+        .filter((r) => r.orient === "h" && r.thickness <= 1.5 && !r.invisible && r.to - r.from < page.width * 0.5)
+        .map((r) => ({ x0: r.from, x1: r.to, y: r.pos, sources: r.sources }));
+      const mp = buildMath(lines, mathRules);
+      lines = mp.lines;
+      if (mp.usedRules.size > 0) graphics = graphics.filter((g) => !(g.kind === "path" && mp.usedRules.has(g)));
+    }
+    const bulletPaths = vectorBullets(lines, graphics);
+    graphics = graphics.filter((g) => !(g.kind === "path" && bulletPaths.has(g)));
+    graphics = mergeDotRuns(graphics);
+    const cls = classify(graphics, pageRect);
+    const usedDeco = applyDecorations(lines, cls.rules, cls.boxes);
+    applyLinks(lines, page.links);
+    const rules = cls.rules.filter((r) => !r.sources.some((s) => usedDeco.has(s)));
+    const boxes = cls.boxes.filter((b) => !usedDeco.has(b.source));
+    const det = detectTables(rules, boxes, lines, cls.others, bodySize);
+    const used = new Set<PathItem>([...usedDeco, ...det.usedPaths, ...cls.ignored]);
+    // Remaining graphics in painting order.
+    const leftover: GraphicItem[] = [];
+    const seen = new Set<GraphicItem>();
+    for (const g of graphics) {
+      if (g.kind === "path" && used.has(g)) continue;
+      if (seen.has(g)) continue;
+      seen.add(g);
+      leftover.push(g);
+    }
+    const freeLines = lines.filter((l) => !det.usedLines.has(l));
+    const figCtx: FigureContext = {
+      run: runCtx,
+      raster: (region) => src.renderRegion(page.index, region, { dpi: 200 * page.scale, withoutText: true, transparent: false }, page.scale),
+      hashBytes,
+      emptyParagraph,
+    };
+    const rot = [...rotated];
+    const fig = buildFigures(leftover, boxes.filter((b) => !used.has(b.source)), freeLines, rot, figCtx, area(pageRect));
+    analyses.push({
+      notes: fn?.notes ?? [],
+      noteBottom: fn ? Math.max(...[...fn.lines].map((l) => l.bbox[3])) : 0,
+      page,
+      lines: freeLines.filter((l) => !fig.usedLines.has(l)),
+      tables: det.tables,
+      drawings: fig.drawings,
+      backgrounds: fig.backgrounds,
+      rotated: rot,
+      hf,
+    });
+    options.onProgress?.(indices.length + pi + 1, indices.length * 2);
+  });
+
+  // Margins per page size, from the flow content of all pages of that size.
+  const sizeKey = (p: PageModel) => `${Math.round(p.width)}x${Math.round(p.height)}`;
+  const margins = new Map<string, Section["margins"]>();
+  const groups = new Map<string, PageAnalysis[]>();
+  for (const a of analyses) {
+    const k = sizeKey(a.page);
+    let g = groups.get(k);
+    if (!g) groups.set(k, (g = []));
+    g.push(a);
+  }
+  const headerLines = header ? header.perPage[header.representative]! : [];
+  const footerLines = footer ? footer.perPage[footer.representative]! : [];
+  for (const [k, group] of groups) {
+    const W = group[0]!.page.width;
+    const H = group[0]!.page.height;
+    let x0 = Infinity;
+    let x1 = -Infinity;
+    let top = Infinity;
+    let bottom = -Infinity;
+    for (const a of group) {
+      for (const l of a.lines) {
+        x0 = Math.min(x0, l.bbox[0]);
+        x1 = Math.max(x1, l.bbox[2]);
+        top = Math.min(top, boxTop(l, l.size * lineRatio));
+        bottom = Math.max(bottom, boxBottom(l));
+      }
+      // The footnote area is part of Word's text area too.
+      if (a.noteBottom) bottom = Math.max(bottom, a.noteBottom);
+      // Drawings may become inline, so they bound the body vertically.
+      for (const d of a.drawings) {
+        top = Math.min(top, d.bbox[1]);
+        bottom = Math.max(bottom, d.bbox[3]);
+      }
+      for (const t of a.tables) {
+        x0 = Math.min(x0, t.bbox[0]);
+        x1 = Math.max(x1, t.bbox[2]);
+        top = Math.min(top, t.bbox[1]);
+        bottom = Math.max(bottom, t.bbox[3]);
+      }
+    }
+    if (!Number.isFinite(x0)) {
+      x0 = 36;
+      x1 = W - 36;
+      top = 36;
+      bottom = H - 36;
+    }
+    const hBottom = headerLines.length ? Math.max(...headerLines.map(boxBottom)) : 0;
+    const fTop = footerLines.length ? Math.min(...footerLines.map((l) => boxTop(l, l.size * lineRatio))) : H;
+    const m = {
+      left: Math.max(0, Math.floor(x0 * 2) / 2),
+      right: Math.max(0, W - x1 - 2),
+      top: Math.max(0, Math.min(top, H / 3) - 0.5, hBottom + 1),
+      bottom: Math.max(12, footerLines.length ? H - fTop + 1 : Math.min(36, (H - bottom) / 2)),
+      header: headerLines.length ? Math.max(0, Math.min(...headerLines.map((l) => boxTop(l, l.size * lineRatio)))) : 18,
+      footer: footerLines.length ? Math.max(0, H - Math.max(...footerLines.map(boxBottom))) : 18,
+    };
+    // The text area ends where the PDF's does (a little slack), so Word breaks pages in the same places.
+    m.bottom = Math.max(0, H - bottom - 3);
+    margins.set(k, m);
+  }
+
+  // Header/footer parts.
+  const headersFooters: HeaderFooter[] = [];
+  const bandPart = (band: typeof header, kind: "header" | "footer"): string | null => {
+    if (!band) return null;
+    const rep = analyses[band.representative]!;
+    const m = margins.get(sizeKey(rep.page))!;
+    const c = { x0: m.left, x1: rep.page.width - m.right };
+    const lines = band.perPage[band.representative]!;
+    const start = kind === "header" ? m.header : Math.min(...lines.map((l) => boxTop(l, l.size * lineRatio)));
+    const items: FlowItem[] = lines.map((line) => ({ kind: "line", line, bbox: line.bbox }));
+    const { blocks } = layoutFlow(items, c, start, flowCtx);
+    if (blocks[0]?.type === "p") blocks[0].spaceBefore = 0;
+    insertPageFields(blocks, indices[band.representative]! + 1, pageCount);
+    const id = kind;
+    headersFooters.push({ id, kind, blocks });
+    return id;
+  };
+  const headerId = bandPart(header, "header");
+  const footerId = bandPart(footer, "footer");
+  const emptyPart = (kind: "header" | "footer") => {
+    const id = `${kind}_empty`;
+    if (!headersFooters.some((h) => h.id === id)) {
+      const p = emptyParagraph();
+      p.line = { rule: "exact", value: 0.05 };
+      headersFooters.push({ id, kind, blocks: [p] });
+    }
+    return id;
+  };
+
+  // Pass 2: lay out the pages and let them flow. Pages of the same size and header/footer share a
+  // section; a hard page break is kept only where the PDF page ended early. Paragraphs and tables
+  // cut by a natural page break are joined again.
+  interface PageOut {
+    blocks: Block[];
+    /** Word y where the page's content ends, and where its text area ends. */
+    end: number;
+    limit: number;
+    pi: number;
+    size: string;
+    hdr: string | null;
+    ftr: string | null;
+    margins: Section["margins"];
+    W: number;
+    H: number;
+    /** Starts with a hard page break (the previous page ended early). */
+    breakBefore: boolean;
+  }
+  const outPages: PageOut[] = [];
+  const bodyLine = bodySize * lineRatio;
+  const zBase = 1;
+  // A page continues onto the next only when its text ran to the foot of the text area;
+  // anything shorter ended on purpose (slides, chapter ends) and keeps its page break.
+  const ended = (p: PageOut) => p.limit - p.end > 1.8 * bodyLine;
+  analyses.forEach((a, pi) => {
+    const W = a.page.width;
+    const H = a.page.height;
+    const m = margins.get(sizeKey(a.page))!;
+    const c = { x0: m.left, x1: W - m.right };
+    // Pictures and drawings with no text over or beside them flow with the text (inline);
+    // the rest are anchored near the paragraph they sit beside.
+    const inline: PlacedDrawing[] = [];
+    const anchored: PlacedDrawing[] = [];
+    for (const d of a.drawings) {
+      const dr = d.drawing;
+      const w = dr.kind === "picture" ? dr.width : dr.kind === "group" ? dr.width : 0;
+      const h = dr.kind === "picture" ? dr.height : dr.kind === "group" ? dr.height : 0;
+      const frame: Rect = [d.origin[0], d.origin[1], d.origin[0] + w, d.origin[1] + h];
+      const rotated = dr.kind === "picture" && dr.rotation !== 0;
+      const sideText = a.lines.some((l) => l.bbox[1] < frame[3] - 1 && l.bbox[3] > frame[1] + 1);
+      const sideTable = a.tables.some((t) => t.bbox[1] < frame[3] - 1 && t.bbox[3] > frame[1] + 1);
+      const others = [...a.drawings, ...a.backgrounds].some((o) => o !== d && o.bbox[1] < frame[3] - 1 && o.bbox[3] > frame[1] + 1);
+      const fits = frame[0] >= m.left - 1 && frame[2] <= W - m.right + 3 && frame[1] >= m.top - 1;
+      if ((dr.kind === "picture" || dr.kind === "group") && !rotated && !sideText && !sideTable && !others && fits && w > 0 && h > 0) inline.push({ ...d, bbox: frame });
+      else anchored.push(d);
+    }
+    const items: FlowItem[] = [
+      ...a.lines.map((line) => ({ kind: "line" as const, line, bbox: line.bbox })),
+      ...a.tables.map((table) => ({ kind: "table" as const, table, bbox: table.bbox })),
+      ...inline.map((d) => ({ kind: "figure" as const, drawing: d.drawing, bbox: d.bbox })),
+    ];
+    const tops = new Map<Paragraph, number>();
+    const { blocks, cursor } = layoutFlow(items, c, m.top, { ...flowCtx, pageLevel: true, tops, pageArea: [m.top, H - m.bottom] });
+    const out: PageOut = {
+      blocks,
+      end: cursor,
+      limit: H - m.bottom,
+      pi,
+      size: sizeKey(a.page),
+      hdr: header ? (header.perPage[pi]!.length ? headerId : emptyPart("header")) : null,
+      ftr: footer ? (footer.perPage[pi]!.length ? footerId : emptyPart("footer")) : null,
+      margins: m,
+      W,
+      H,
+      breakBefore: false,
+    };
+
+    // Continue the previous page when it ran to its foot: rejoin a split paragraph or table.
+    // Join with the last page that still has content (a page wholly merged into its predecessor
+    // passes the join on).
+    // How the previous page ended decides; the blocks join the last page that still has some.
+    const prev = outPages[outPages.length - 1];
+    const target = [...outPages].reverse().find((o) => o.blocks.length > 0);
+    const emptyBefore = blocks.length === 0;
+    if (prev && target && prev.size === out.size) {
+      // A table continuing with the same columns joins even across a short gap at the page foot
+      // (rows that don't fit move to the next page whole).
+      const tableGap = prev.limit - prev.end < 8 * bodyLine;
+      const before = blocks.length;
+      if (!ended(prev) || tableGap) joinAcrossPages(target.blocks, blocks, c, paraMeta, !ended(prev));
+      out.breakBefore = ended(prev) && blocks.length === before;
+    }
+
+    // Paragraphs drawings can hang from: the main flow and newspaper columns (not table cells).
+    const anchorable: Paragraph[] = [];
+    for (const b of blocks) {
+      if (b.type === "p") anchorable.push(b);
+      else if (b.asColumns) for (const cell of b.rows[0]!.cells) for (const x of cell.blocks) if (x.type === "p") anchorable.push(x);
+    }
+    const candidates = anchorable.filter((p) => tops.has(p)).sort((p, q) => tops.get(p)! - tops.get(q)!);
+    let fallback: Paragraph | null = candidates[0] ?? null;
+    // The paragraph a drawing hangs from: the nearest one starting above it. Drawings above all
+    // text are placed on the page instead, held by the page's first paragraph.
+    const holder = (y: number): [Paragraph, number | null] => {
+      let best: Paragraph | null = null;
+      for (const p of candidates) if (tops.get(p)! <= y + 0.5) best = p;
+      // Measured from the paragraph's outer top, space before included (how readers lay it out).
+      if (best) return [best, tops.get(best)! - best.spaceBefore];
+      if (!fallback) {
+        fallback = emptyParagraph();
+        fallback.line = { rule: "exact", value: 0.05 };
+        blocks.unshift(fallback);
+        tops.set(fallback, m.top);
+      }
+      return [fallback, null];
+    };
+    const place = (d: PlacedDrawing, behind: boolean) => {
+      const [p, top] = holder(d.origin[1]);
+      const drawing: Drawing = d.drawing;
+      drawing.placement =
+        top === null
+          ? { kind: "anchor", x: d.origin[0], y: d.origin[1], yFrom: "page", behindText: behind, z: zBase + d.z, wrap: "none" }
+          : { kind: "anchor", x: d.origin[0], y: d.origin[1] - top, yFrom: "paragraph", behindText: behind, z: zBase + d.z, wrap: "none" };
+      p.inlines.unshift({ type: "drawing", drawing });
+    };
+    // Text in the flow and in tables: drawings over it go behind.
+    const flowRects = [...a.lines.map((l) => l.bbox), ...a.tables.flatMap((t) => t.cells.flatMap((cl) => cl.lines.map((l) => l.bbox)))];
+    for (const b of a.backgrounds) place(b, true);
+    for (const d of anchored) {
+      const overText = flowRects.some((r) => overlapArea(r, d.bbox) > area(r) * 0.3 && area(intersect(r, d.bbox)) > 0);
+      place(d, overText && area(d.bbox) > 0);
+    }
+    for (const f of a.rotated) {
+      const tb = textBoxForRotated(f, { run: runCtx, raster: () => ({ png: new Uint8Array(), width: 0, height: 0 }), hashBytes, emptyParagraph });
+      if (tb) place({ drawing: tb, origin: [tb.x, tb.y], bbox: f.bbox, z: 100000 }, false);
+    }
+    // Internal links land on the page's first paragraph.
+    const bookmark = anchorName(indices[pi]!);
+    if (bookmark) {
+      let first = blocks.find((b): b is Paragraph => b.type === "p");
+      if (!first) {
+        first = emptyParagraph();
+        first.line = { rule: "exact", value: 0.05 };
+        blocks.unshift(first);
+      }
+      first.inlines.unshift({ type: "bookmark", name: bookmark });
+    }
+    if (blocks.length === 0 && (emptyBefore || out.breakBefore)) {
+      const p = emptyParagraph();
+      p.line = { rule: "exact", value: 0.05 };
+      blocks.push(p);
+    }
+    outPages.push(out);
+  });
+
+  // Footnotes: Word numbers them when the PDF did 1, 2, 3...; otherwise the marks are kept.
+  const allNotes = analyses.flatMap((a) => a.notes);
+  const auto = allNotes.every((n, i) => n.mark === String(i + 1));
+  const footnotes: Footnote[] = [];
+  analyses.forEach((a) => {
+    const m = margins.get(sizeKey(a.page))!;
+    const c = { x0: m.left, x1: a.page.width - m.right };
+    for (const n of a.notes) {
+      const ref = n.refChars[0]!.footnote!;
+      if (auto) ref.mark = null;
+      const markSet = new Set(n.markChars);
+      const lines = n.lines.map((l, i) => (i === 0 ? { ...l, chars: l.chars.filter((ch) => !markSet.has(ch)) } : l));
+      const items: FlowItem[] = lines.map((line) => ({ kind: "line", line, bbox: line.bbox }));
+      const top = Math.min(...lines.map((l) => l.bbox[1]));
+      const { blocks } = layoutFlow(items, c, top, flowCtx);
+      const paras = blocks.filter((b): b is Paragraph => b.type === "p");
+      if (paras.length === 0) continue;
+      paras[0]!.spaceBefore = 0;
+      const style = styleOf(n.markChars[0]!, n.lines[0]!.baseline, bodyFont);
+      paras[0]!.inlines.unshift({ type: "footnoteMark", mark: ref.mark, style }, { type: "text", text: " ", style: { ...style, position: 0 } });
+      footnotes.push({ id: ref.id, blocks: paras });
+    }
+  });
+
+  // Sections: one per run of pages sharing size and header/footer. A first page that only lacks
+  // the header/footer joins the next page's section with its own first-page header (titlePg).
+  interface Segment {
+    blocks: Block[];
+    section: Section;
+  }
+  const segments: Segment[] = [];
+  const sectionFor = (o: PageOut, breakType: Section["breakType"], columns: Section["columns"]): Section => ({
+    pageWidth: o.W,
+    pageHeight: o.H,
+    margins: o.margins,
+    columns,
+    breakType,
+    headerId: o.hdr,
+    footerId: o.ftr,
+  });
+  let firstRefs: { hdr: string | null; ftr: string | null } | null = null;
+  if (outPages.length > 1) {
+    const [p0, p1] = [outPages[0]!, outPages[1]!];
+    if (p0.size === p1.size && (p0.hdr !== p1.hdr || p0.ftr !== p1.ftr)) {
+      firstRefs = { hdr: p0.hdr, ftr: p0.ftr };
+      p0.hdr = p1.hdr;
+      p0.ftr = p1.ftr;
+    }
+  }
+  const pageBreakBefore = (blocks: Block[]) => {
+    const first = blocks[0];
+    if (first && first.type === "p") first.pageBreakBefore = true;
+    else {
+      const p = emptyParagraph();
+      p.line = { rule: "exact", value: 0.05 };
+      p.pageBreakBefore = true;
+      blocks.unshift(p);
+    }
+  };
+  let current: Segment | null = null;
+  outPages.forEach((o, k) => {
+    const prev = outPages[k - 1];
+    const newGroup = !prev || prev.size !== o.size || prev.hdr !== o.hdr || prev.ftr !== o.ftr;
+    if (newGroup) {
+      current = { blocks: [], section: sectionFor(o, "nextPage", null) };
+      if (k === 0 && firstRefs) {
+        current.section.firstHeaderId = firstRefs.hdr ?? (o.hdr ? emptyPart("header") : null);
+        current.section.firstFooterId = firstRefs.ftr ?? (o.ftr ? emptyPart("footer") : null);
+      }
+      segments.push(current);
+    } else if (o.breakBefore) pageBreakBefore(o.blocks);
+    for (const b of o.blocks) {
+      if (b.type === "table" && b.asColumns) {
+        // Newspaper columns: their own continuous section, with a column break after each column.
+        const cols: Block[] = [];
+        b.rows[0]!.cells.forEach((cell, i, all) => {
+          const blocks = [...cell.blocks];
+          if (i < all.length - 1) {
+            // The break gets its own hairline paragraph: a break at the end of a text paragraph
+            // would leave that paragraph's mark as an empty line atop the next column.
+            const p = emptyParagraph();
+            p.line = { rule: "exact", value: 0.05 };
+            p.inlines.push({ type: "break", kind: "column" });
+            blocks.push(p);
+          }
+          cols.push(...blocks);
+        });
+        segments.push({ blocks: cols, section: sectionFor(o, current!.blocks.length || segments.length > 1 ? "continuous" : current!.section.breakType, b.asColumns) });
+        current = { blocks: [], section: sectionFor(o, "continuous", null) };
+        segments.push(current);
+        continue;
+      }
+      current!.blocks.push(b);
+    }
+  });
+  // A section can't be empty: drop empty segments (their properties carry over unchanged).
+  const filled = segments.filter((sg) => sg.blocks.length > 0);
+  // A segment that starts a page group must begin on a new page.
+  for (let k = 0; k < filled.length; k++) {
+    const sg = filled[k]!;
+    const prev = filled[k - 1];
+    if (prev && (prev.section.pageWidth !== sg.section.pageWidth || prev.section.pageHeight !== sg.section.pageHeight || prev.section.headerId !== sg.section.headerId || prev.section.footerId !== sg.section.footerId)) {
+      sg.section.breakType = "nextPage";
+    }
+  }
+  const body: Block[] = [];
+  let finalSection: Section | null = null;
+  filled.forEach((sg, k) => {
+    if (k === filled.length - 1) finalSection = sg.section;
+    else {
+      const last = sg.blocks[sg.blocks.length - 1];
+      if (last && last.type === "p" && !last.section) last.section = sg.section;
+      else {
+        const p = emptyParagraph();
+        p.line = { rule: "exact", value: 0.05 };
+        p.section = sg.section;
+        sg.blocks.push(p);
+      }
+    }
+    body.push(...sg.blocks);
+  });
+
+  // Headings: larger or bold short paragraphs at top level.
+  const styles: ParagraphStyleDef[] = [];
+  const candidates: { p: Paragraph; m: ParagraphMeta; bySize: boolean }[] = [];
+  for (const b of body) {
+    if (b.type !== "p") continue;
+    const m = paraMeta.get(b);
+    if (!m || m.list || m.lines > 3 || m.chars === 0 || m.chars > 160) continue;
+    if (m.size >= bodySize * 1.18) candidates.push({ p: b, m, bySize: true });
+    else if (m.bold && m.lines === 1 && m.chars <= 90 && Math.abs(m.size - bodySize) < 0.6) candidates.push({ p: b, m, bySize: false });
+  }
+  const levels = [...new Set(candidates.filter((c) => c.bySize).map((c) => Math.round(c.m.size * 2) / 2))].sort((a, b) => b - a);
+  const used = new Set<number>();
+  for (const c of candidates) {
+    let level = c.bySize ? levels.indexOf(Math.round(c.m.size * 2) / 2) : levels.length;
+    level = Math.min(level, 5);
+    c.p.styleId = `Heading${level + 1}`;
+    c.p.outlineLevel = null;
+    used.add(level);
+  }
+  for (const level of [...used].sort()) {
+    styles.push({ id: `Heading${level + 1}`, name: `heading ${level + 1}`, basedOn: "Normal", next: "Normal", outlineLevel: level, run: {} });
+  }
+
+  return {
+    body,
+    footnotes,
+    finalSection: finalSection ?? {
+      pageWidth: 612,
+      pageHeight: 792,
+      margins: { top: 72, right: 72, bottom: 72, left: 72, header: 36, footer: 36 },
+      columns: null,
+      breakType: "nextPage",
+      headerId: null,
+      footerId: null,
+    },
+    headersFooters,
+    styles,
+    defaults: { font: bodyFont, size: bodySize, color: bodyColor },
+    lists: flowCtx.lists,
+    properties: { title: meta.title, author: meta.author, subject: meta.subject, keywords: meta.keywords },
+  };
+}

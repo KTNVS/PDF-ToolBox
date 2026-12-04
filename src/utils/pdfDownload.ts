@@ -46,13 +46,14 @@ function isAllPages(pages: number[], pageCount: number): boolean {
 export function downloadFilename(
   name: string,
   pages: number[],
-  pageCount: number
+  pageCount: number,
+  extension = "pdf"
 ): string {
   const base = name.replace(/\.pdf$/i, "").replace(/[\\/:*?"<>|]/g, "_");
   const suffix = isAllPages(pages, pageCount)
     ? ""
     : ` (p. ${formatPageList(pages)})`;
-  return `${base}${suffix}.pdf`;
+  return `${base}${suffix}.${extension}`;
 }
 
 async function checkpoint(request: DownloadRequest, done: number) {

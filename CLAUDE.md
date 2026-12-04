@@ -37,12 +37,21 @@ Fully client-side React 19 + TypeScript + Vite app for viewing and editing PDFs 
 - Image `previewUrl`s are object URLs and must be revoked (`revokeParsedPages`) when parsed page data is discarded.
 
 ### Download
-- The Download button in the tool sidebar opens [src/components/DownloadCard.tsx](src/components/DownloadCard.tsx), a medium card anchored beside it with fixed positioning, because the sidebar scrolls and would clip it. It offers all pages or a custom range (parsed by [src/utils/pageRange.ts](src/utils/pageRange.ts)), plus Optimise size, Strip metadata and Flatten pages (150/300 dpi). Options persist in localStorage (`pdf-toolbox:download`).
+- The Download button in the tool sidebar opens [src/components/DownloadCard.tsx](src/components/DownloadCard.tsx), a tall card anchored beside it with fixed positioning, because the sidebar scrolls and would clip it. It offers a format (PDF or Word), all pages or a custom range (parsed by [src/utils/pageRange.ts](src/utils/pageRange.ts)), Strip metadata, and for PDF also Optimise size and Flatten pages (150/300 dpi). Options persist in localStorage (`pdf-toolbox:download`).
 - [src/utils/pdfDownload.ts](src/utils/pdfDownload.ts) builds the file:
   - With every option off and all pages selected, it returns the original `File` untouched.
   - Otherwise pdf-lib copies the chosen pages (or mupdf renders them to JPEG when flattening) and handles metadata.
   - Optimise re-saves the result through mupdf (`garbage=deduplicate,compress`) and keeps it only if it's smaller.
-- Other export formats (Word, PowerPoint, HTML, images) were tried and removed, because each one gave only partial fidelity. Don't re-add them without a plan for full fidelity.
+- Word export goes through [src/utils/docxDownload.ts](src/utils/docxDownload.ts), which runs the `pdf-to-docx` package in a module worker ([src/workers/docxWorker.ts](src/workers/docxWorker.ts); keep `worker.format: "es"` in the Vite config).
+- Other export formats (PowerPoint, HTML, images) were tried and removed, because each one gave only partial fidelity. Don't re-add them without a plan for full fidelity like the Word converter's.
+
+### pdf-to-docx package
+- [packages/pdf-to-docx/](packages/pdf-to-docx/) is an npm workspace holding the PDF to Word converter. It is an isolated library: never import from `src/` inside it, and keep it free of DOM APIs. Its own tsconfig uses `lib: ES2022` only and enforces both rules. The app imports it as `pdf-to-docx`.
+- The package README describes the pipeline (extract, then layout, then write) and its dev scripts. `npm run build` type-checks it separately. `npm run convert -w pdf-to-docx -- file.pdf` converts a file in Node.
+- Verify converter changes by rendering, not by reading XML. Run `node scripts/compare.ts` on the PDFs in `test_pdfs/` (including `synthetic/`, which is git-ignored) and look at the side-by-side PNGs. Page counts must match the originals. LibreOffice is the local renderer. Word is stricter, so keep the writer's element order and value ranges exactly as ECMA-376 requires.
+- Pages flow rather than being fixed. `layout/document.ts` decides hard breaks (a page that ended early) versus continuation. `layout/pages.ts` rejoins split paragraphs and tables. Anchored drawings are positioned relative to the paragraph above them, measured from its outer top (space before included).
+- Mathematics (`src/layout/math.ts`) only runs on pages using TeX maths fonts. It turns structures into pseudo characters carrying a `MathNode` tree, which the writer emits as OMML. Fraction bars and radical overbars are consumed before decorations and tables see them.
+- Lengths in the layout and document model are PDF points with a top-left origin. Conversion to twips, half-points, eighths and EMU happens only in `src/docx/xml.ts`, which also clamps to Word's limits.
 
 ## UI
 

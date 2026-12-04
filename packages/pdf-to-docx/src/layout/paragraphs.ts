@@ -1,0 +1,595 @@
+import type { Inline, ListDef, Paragraph, TabStop } from "../doc.ts";
+import { median } from "./geom.ts";
+import { isBulletChar, MARKER_RE, type Line, type StyledChar } from "./lines.ts";
+import { charsToInlines, isRtlText, logicalOrder, styleOf, SYMBOL_PUA, type RunOptions } from "./runs.ts";
+import { addSpacing, fitLineBreaks } from "./fit.ts";
+import { isMathChar, mathFromChars } from "./math.ts";
+import { boxTop } from "./vertical.ts";
+
+export interface Container {
+  x0: number;
+  x1: number;
+}
+
+export interface ListMarker {
+  kind: "bullet" | "enum";
+  text: string;
+  /** Marker and text start positions. */
+  markerX: number;
+  textX: number;
+  char: StyledChar;
+}
+
+export interface ParagraphMeta {
+  /** Dominant size and whether all text is bold (for heading detection). */
+  size: number;
+  bold: boolean;
+  chars: number;
+  lines: number;
+  list: ListMarker | null;
+  firstLine: Line;
+  lastLine: Line;
+}
+
+export interface FlowContext {
+  /** True for the page's main text flow (not table cells): column bands may become Word columns. */
+  pageLevel?: boolean;
+  /** Top and bottom of the page's text area (page level only). */
+  pageArea?: [number, number];
+  /** Word-layout top of each main-flow paragraph, for anchoring drawings near it. */
+  tops?: Map<Paragraph, number>;
+  /** Baselines shared by lines in side-by-side columns: each such line is a row of its own. */
+  rowBaselines?: number[];
+  /** Word lists created so far (shared by the whole document). */
+  lists: ListDef[];
+  run: Omit<RunOptions, "baseline" | "justified">;
+  /** Typical line pitch as a multiple of font size, for single-line paragraphs. */
+  lineRatio: number;
+  emptyParagraph: () => Paragraph;
+  meta: Map<Paragraph, ParagraphMeta>;
+}
+
+const CJK = /[　-鿿가-힯豈-﫿]/;
+
+/** Merges lines that share a baseline (side by side in one column) into one row. */
+export function mergeRows(lines: Line[]): Line[] {
+  const sorted = [...lines].sort((a, b) => a.baseline - b.baseline || a.bbox[0] - b.bbox[0]);
+  const rows: Line[] = [];
+  for (const l of sorted) {
+    const last = rows[rows.length - 1];
+    if (last && Math.abs(last.baseline - l.baseline) <= 0.3 * Math.min(last.size, l.size)) {
+      const chars = [...last.chars, ...l.chars].sort((a, b) => a.x0 - b.x0);
+      rows[rows.length - 1] = {
+        ...last,
+        chars,
+        bbox: [Math.min(last.bbox[0], l.bbox[0]), Math.min(last.bbox[1], l.bbox[1]), Math.max(last.bbox[2], l.bbox[2]), Math.max(last.bbox[3], l.bbox[3])],
+        size: last.chars.length >= l.chars.length ? last.size : l.size,
+      };
+    } else rows.push(l);
+  }
+  return rows;
+}
+
+function trimmed(line: Line): StyledChar[] {
+  let a = 0;
+  let b = line.chars.length;
+  while (a < b && !line.chars[a]!.c.trim()) a++;
+  while (b > a && !line.chars[b - 1]!.c.trim()) b--;
+  return line.chars.slice(a, b);
+}
+
+const left = (l: Line) => trimmed(l)[0]?.x0 ?? l.bbox[0];
+const right = (l: Line) => {
+  const t = trimmed(l);
+  return t[t.length - 1]?.x1 ?? l.bbox[2];
+};
+
+/** Width of the first word of a line (for the "would it have fit" paragraph-break test). */
+function firstWordWidth(line: Line): number {
+  const t = trimmed(line);
+  if (t.length === 0) return 0;
+  let end = t[0]!.x1;
+  for (const c of t) {
+    if (!c.c.trim()) break;
+    end = c.x1;
+  }
+  return end - t[0]!.x0;
+}
+
+function detectMarker(line: Line): ListMarker | null {
+  const t = trimmed(line);
+  if (t.length < 2) return null;
+  // The marker is the first word, followed by a space or a visible gap.
+  let i = 0;
+  let word = "";
+  while (i < t.length && t[i]!.c.trim() && word.length < 8) {
+    word += t[i]!.c;
+    i++;
+    if (isBulletChar(word)) break;
+  }
+  if (!MARKER_RE.test(word)) return null;
+  // Skip spaces to the text.
+  let j = i;
+  while (j < t.length && !t[j]!.c.trim()) j++;
+  if (j >= t.length) return null;
+  const gap = t[j]!.x0 - t[i - 1]!.x1;
+  const size = t[0]!.size;
+  if (j === i && gap < size * 0.15) return null;
+  // Plain hyphens and letters need a clear gap to count as markers ("a) " vs "a word").
+  if (/^[-o*+]$/.test(word) && gap < size * 0.4) return null;
+  if (/^[a-zA-Z][.)]$/.test(word) && !/^[a-hA-H][.)]$|^[ivxIVX][.)]$/.test(word)) return null;
+  const bullet = isBulletChar(word) || /^[-–—*+o]$/.test(word);
+  if (!bullet && gap < size * 0.45) return null;
+  return { kind: bullet ? "bullet" : "enum", text: word, markerX: t[0]!.x0, textX: t[j]!.x0, char: t[0]! };
+}
+
+const isBoldLine = (l: Line) => trimmed(l).every((c) => !c.c.trim() || c.font.bold);
+
+/** Splits a run of rows (one column, reading order) into paragraphs. */
+export function groupParagraphs(rows: Line[], container: Container, docRatio: number, rowBaselines: number[] = []): Line[][] {
+  const maxWidth = Math.max(0, ...rows.map((l) => right(l) - left(l)));
+  // Running text in side-by-side columns also shares baselines; only short lines are form rows.
+  const isRow = (l: Line) => rowBaselines.some((b) => Math.abs(b - l.baseline) < 1) && right(l) - left(l) < maxWidth * 0.8;
+  const paras: Line[][] = [];
+  let cur: Line[] = [];
+  const pitches: number[] = [];
+  for (let i = 1; i < rows.length; i++) {
+    const d = rows[i]!.baseline - rows[i - 1]!.baseline;
+    if (d > 0 && Math.abs(rows[i]!.size - rows[i - 1]!.size) < 0.5) pitches.push(d / rows[i]!.size);
+  }
+  // Local spacing, but never looser than the document's: a column of widely spaced cells is not one paragraph.
+  const typicalPitch = Math.min(pitches.length ? median(pitches) : docRatio, docRatio * 1.15);
+
+  for (const row of rows) {
+    if (cur.length === 0) {
+      cur.push(row);
+      continue;
+    }
+    const prev = cur[cur.length - 1]!;
+    const size = Math.max(row.size, prev.size);
+    const pitch = row.baseline - prev.baseline;
+    let brk = false;
+    if (detectMarker(row) || isDisplayMath(row, container) || isDisplayMath(prev, container)) brk = true;
+    else if (isRow(prev) && isRow(row) && !(Math.abs(left(prev) - left(row)) < 1.5 && Math.abs(right(prev) - right(row)) < 1.5)) brk = true;
+    else if (Math.abs(row.size - prev.size) > Math.max(0.6, 0.12 * prev.size)) brk = true;
+    else if (pitch > Math.max(typicalPitch * 1.3, 1.45) * size || pitch < 0.5 * size) brk = true;
+    else if (isBoldLine(prev) !== isBoldLine(row) && (cur.length === 1 || isBoldLine(prev))) brk = true;
+    else if (segments(trimmed(prev)).length > 1 || segments(trimmed(row)).length > 1) brk = true;
+    else {
+      // Would the next line's first word have fitted on this line? Then the break was forced.
+      // Where the room is depends on how the lines are aligned.
+      const spaceW = 0.28 * prev.size;
+      const sameLeft = Math.abs(left(prev) - left(row)) < 1.5;
+      const sameRight = Math.abs(right(prev) - right(row)) < 1.5;
+      const sameCenter = Math.abs(left(prev) + right(prev) - left(row) - right(row)) < 4;
+      let room = container.x1 - right(prev);
+      // Right-aligned blocks have room on the left; a full-width line under an indented one is
+      // just a justified paragraph with a first-line indent.
+      const fullWidth = left(row) - container.x0 < 1.5 && right(row) > container.x1 - 3;
+      if (!sameLeft && sameRight && !fullWidth) room = left(prev) - container.x0;
+      else if (!sameLeft && !sameRight && sameCenter) room = container.x1 - container.x0 - (right(prev) - left(prev));
+      if (room > firstWordWidth(row) + spaceW + 1) brk = true;
+      // An indented line after a full line starts a new paragraph (first-line indent style),
+      // unless it continues a hanging indent established by this paragraph.
+      const indent = left(row) - left(prev);
+      if (!brk && indent > 0.8 * size) {
+        const first = cur[0]!;
+        const hanging = cur.length === 1 && left(row) > left(first) && detectMarker(first) === null && room <= firstWordWidth(row) + spaceW + 1;
+        if (!hanging && !(cur.length >= 2 && Math.abs(left(row) - left(cur[1]!)) < 1)) brk = true;
+      }
+      // A list item's continuation lines align with its text; a line back at the marker ends a
+      // hanging item, unless the item has no hanging lines yet (then the number is plain text).
+      const m = detectMarker(cur[0]!);
+      if (m && cur.length >= 2 && left(cur[1]!) > m.markerX + 0.6 * size && left(row) < m.textX - 0.6 * size) brk = true;
+    }
+    if (brk) {
+      paras.push(cur);
+      cur = [row];
+    } else cur.push(row);
+  }
+  if (cur.length) paras.push(cur);
+  return paras;
+}
+
+type Align = Paragraph["align"];
+
+function detectAlign(lines: Line[], c: Container): Align {
+  const width = c.x1 - c.x0;
+  if (lines.length === 1) {
+    const l = left(lines[0]!);
+    const r = right(lines[0]!);
+    const lg = l - c.x0;
+    const rg = c.x1 - r;
+    if (lg > 6 && Math.abs(lg - rg) < Math.max(3, 0.03 * width)) return "center";
+    if (rg < 4 && lg > 0.25 * width) return "right";
+    return "left";
+  }
+  const lefts = lines.map(left);
+  const rights = lines.map(right);
+  const centers = lines.map((l) => (left(l) + right(l)) / 2);
+  const spread = (v: number[]) => Math.max(...v) - Math.min(...v);
+  const body = rights.slice(0, -1);
+  const lastRight = rights[rights.length - 1]!;
+  const restAligned = spread(lefts.slice(1)) < 1.5;
+  const indentFirst = lefts[0]! >= lefts[1]! - 1;
+  if (spread(body) < 1.5 && lastRight <= Math.max(...body) + 1 && restAligned && indentFirst) {
+    // Full-width lines whose rights line up: justified (a lone two-line case counts too).
+    if (lines.length > 2 || right(lines[0]!) - left(lines[0]!) > width * 0.6) return "both";
+  }
+  if (spread(centers) < 2.5 && spread(lefts) > 3) return "center";
+  if (spread(rights) < 1.5 && spread(lefts) > 3) return "right";
+  return "left";
+}
+
+/** Splits a line's characters at wide gaps; each piece after the first is preceded by a tab. */
+function segments(chars: StyledChar[]): StyledChar[][] {
+  const segs: StyledChar[][] = [];
+  let cur: StyledChar[] = [];
+  let lastInk: StyledChar | null = null;
+  for (const c of chars) {
+    if (c.c.trim() && lastInk) {
+      const gap = c.x0 - lastInk.x1;
+      if (gap > Math.max(1.5 * c.size, 12)) {
+        while (cur.length && !cur[cur.length - 1]!.c.trim()) cur.pop();
+        segs.push(cur);
+        cur = [];
+      }
+    }
+    if (!c.c.trim() && cur.length === 0 && segs.length > 0) continue;
+    cur.push(c);
+    if (c.c.trim()) lastInk = c;
+  }
+  segs.push(cur);
+  return segs.filter((s) => s.length > 0);
+}
+
+const LEADER_RE = /^[.\s·…_-]{4,}$/;
+
+export interface BuiltParagraph {
+  paragraph: Paragraph;
+  /** Word layout: top of the first line box and bottom of the last. */
+  top: number;
+  bottom: number;
+  /** A display equation's number, set at the right margin: (1), (2.3)... */
+  equationNumber?: Inline[];
+}
+
+const EQ_NUMBER_RE = /^\(\s*[\w.\-′']{1,8}\s*\)$/;
+
+/** Splits a trailing equation number off a line ("... (3)" far to the right). */
+function equationNumber(chars: StyledChar[], c: Container): { body: StyledChar[]; number: StyledChar[] } | null {
+  const segs = segments(chars);
+  if (segs.length < 2) return null;
+  const last = segs[segs.length - 1]!;
+  const text = last.map((ch) => ch.c).join("").trim();
+  if (!EQ_NUMBER_RE.test(text) || c.x1 - last[last.length - 1]!.x1 > 6 * last[0]!.size) return null;
+  return { body: segs.slice(0, -1).flat(), number: last };
+}
+
+/**
+ * A display equation: a line that is mostly mathematics (maths fonts, maths structures, symbols)
+ * with at most a couple of words of text (operator names like "softmax").
+ */
+export function isDisplayMath(line: Line, c: Container): boolean {
+  let chars = trimmed(line);
+  const eq = equationNumber(chars, c);
+  if (eq) chars = eq.body;
+  const ink = chars.filter((ch) => ch.c.trim() || ch.math);
+  if (ink.length === 0) return false;
+  const structures = ink.filter((ch) => ch.math).length;
+  const mathChars = ink.filter((ch) => isMathChar(ch)).length;
+  if (mathChars === 0) return false;
+  // Words in text fonts (runs of 3+ letters).
+  let words = 0;
+  let run = 0;
+  for (const ch of chars) {
+    if (/\p{L}/u.test(ch.c) && !isMathChar(ch)) run++;
+    else {
+      if (run >= 3) words++;
+      run = 0;
+    }
+  }
+  if (run >= 3) words++;
+  const symbols = ink.filter((ch) => !isMathChar(ch) && !/\p{L}/u.test(ch.c)).length;
+  const share = (mathChars + symbols) / ink.length;
+  // Display maths is set apart: indented or centred, or numbered.
+  const x0 = Math.min(...ink.map((ch) => ch.x0));
+  const x1 = Math.max(...ink.map((ch) => ch.x1));
+  const centred = Math.abs((x0 + x1) / 2 - (c.x0 + c.x1) / 2) < 0.12 * (c.x1 - c.x0);
+  const apart = eq !== null || x0 - c.x0 > 2 * line.size || centred;
+  if (!apart) return false;
+  if (structures > 0 && words <= 1) return true;
+  return words <= 1 && share >= 0.6 && ink.length >= 3;
+}
+
+/** Splits characters into plain text and maths stretches; only structured maths becomes an equation. */
+function mathPieces(chars: StyledChar[], baseline: number): { math: boolean; chars: StyledChar[] }[] {
+  const out: { math: boolean; chars: StyledChar[] }[] = [];
+  // Symbols of TeX text fonts join maths next to them (digits, brackets, Greek capitals, operators).
+  const mathy = (ch: StyledChar) => !ch.footnote && !ch.footnoteRest && (isMathChar(ch) || ((ch.font.tex === "tx" || ch.font.tex === "t1") && !/[A-Za-z]/.test(ch.c) && ch.c.trim() !== ""));
+  let i = 0;
+  while (i < chars.length) {
+    const ch = chars[i]!;
+    // Spaces (even in a maths font) belong to the text around an equation.
+    if (!isMathChar(ch) || !ch.c.trim() || ch.footnote || ch.footnoteRest) {
+      const last = out[out.length - 1];
+      if (last && !last.math) last.chars.push(ch);
+      else out.push({ math: false, chars: [ch] });
+      i++;
+      continue;
+    }
+    // Take TeX symbols just before the maths ("(1 − β)" starts at the bracket).
+    let start = i;
+    while (start > 0 && mathy(chars[start - 1]!) && !isMathChar(chars[start - 1]!)) start--;
+    if (start < i) {
+      const last = out[out.length - 1]!;
+      last.chars.splice(last.chars.length - (i - start), i - start);
+      if (last.chars.length === 0) out.pop();
+    }
+    // Extend over maths characters, symbols and the spaces between them.
+    let j = i;
+    let end = i;
+    while (j < chars.length) {
+      const cj = chars[j]!;
+      if (mathy(cj)) end = j;
+      else if (cj.c !== " " || !chars[j + 1] || !mathy(chars[j + 1]!)) break;
+      j++;
+    }
+    const span = chars.slice(start, end + 1);
+    // Only stretches with structure (pseudo characters, scripts, accents) need an equation.
+    const structured = span.some((s) => s.math || Math.abs(s.oy - baseline) > 0.15 * s.size || /[\u0300-\u036F\u20D0-\u20FF]/.test(s.c));
+    if (structured) out.push({ math: true, chars: span });
+    else {
+      const last = out[out.length - 1];
+      if (last && !last.math) last.chars.push(...span);
+      else out.push({ math: false, chars: span });
+    }
+    i = end + 1;
+  }
+  return out;
+}
+
+/**
+ * Builds one Word paragraph from its lines. `cursor` is where the previous block ends (Word layout);
+ * the result's spacing places the first baseline where the PDF has it.
+ */
+export function buildParagraph(lines: Line[], c: Container, cursor: number, ctx: FlowContext): BuiltParagraph {
+  if (lines.length === 1 && isDisplayMath(lines[0]!, c)) return buildDisplayMath(lines[0]!, c, cursor, ctx);
+  const p = ctx.emptyParagraph();
+  const first = lines[0]!;
+  let marker = detectMarker(first);
+  // Wrapped lines back under the marker: an ordinary paragraph that starts with a number or symbol.
+  if (marker && lines.length > 1 && left(lines[1]!) < marker.textX - 0.6 * first.size) marker = null;
+  const align = marker ? "left" : detectAlign(lines, c);
+  p.align = align;
+
+  // Line pitch.
+  let lh: number;
+  if (lines.length > 1) {
+    const ds: number[] = [];
+    for (let i = 1; i < lines.length; i++) ds.push(lines[i]!.baseline - lines[i - 1]!.baseline);
+    lh = median(ds);
+  } else {
+    lh = first.size * ctx.lineRatio;
+  }
+  lh = Math.max(lh, first.size * 0.9);
+  p.line = { rule: "exact", value: Math.round(lh * 20) / 20 };
+
+  // Horizontal geometry.
+  const l0 = left(first);
+  const restLeft = lines.length > 1 ? Math.min(...lines.slice(1).map(left)) : l0;
+  const maxRight = Math.max(...lines.map(right));
+  if (marker) {
+    p.indentLeft = marker.textX - c.x0;
+    p.firstLine = -(marker.textX - marker.markerX);
+  } else if (align === "center") {
+    const mid = (c.x0 + c.x1) / 2;
+    const center = lines.length === 1 ? (l0 + right(first)) / 2 : median(lines.map((l) => (left(l) + right(l)) / 2));
+    const shift = center - mid;
+    if (Math.abs(shift) > 1.5) {
+      if (shift > 0) p.indentLeft = 2 * shift;
+      else p.indentRight = -2 * shift;
+    }
+  } else if (align === "right") {
+    p.indentRight = Math.max(0, c.x1 - maxRight);
+  } else {
+    p.indentLeft = (lines.length > 1 ? restLeft : l0) - c.x0;
+    p.firstLine = l0 - (lines.length > 1 ? restLeft : l0);
+    if (align === "both") p.indentRight = Math.max(0, c.x1 - maxRight - 0.5);
+    else if (lines.length > 1 && maxRight < c.x1 - 2.5 * first.size) p.indentRight = Math.max(0, c.x1 - maxRight - 3);
+  }
+  if (p.indentLeft < 0) p.indentLeft = 0;
+
+  // Vertical placement. Maths taller than a line makes Word grow that line ("at least" spacing).
+  const tallTop = (l: Line) => Math.min(Infinity, ...l.chars.filter((ch) => ch.math).map((ch) => ch.y0));
+  const tallBottom = (l: Line) => Math.max(-Infinity, ...l.chars.filter((ch) => ch.math).map((ch) => ch.y1));
+  const hasMath = lines.some((l) => l.chars.some((ch) => ch.math));
+  let top = boxTop(first, lh);
+  let extraBelow = 0;
+  if (hasMath) {
+    p.line = { rule: "atLeast", value: p.line.value };
+    top = Math.min(top, tallTop(first) - 0.5);
+    const last = lines[lines.length - 1]!;
+    extraBelow = Math.max(0, tallBottom(last) - (last.baseline + 0.25 * last.size));
+  }
+  p.spaceBefore = Math.max(0, Math.round((top - cursor) * 20) / 20);
+  const wordTop = cursor + p.spaceBefore;
+  const bottom = Math.max(wordTop + lh * lines.length, boxTop(first, lh) + lh * lines.length) + extraBelow;
+
+  // Natural word space of justified text: the last line is not stretched.
+  let naturalSpace: number | null = null;
+  if (align === "both") {
+    const advances = (l: Line) => {
+      const t = trimmed(l);
+      const out: number[] = [];
+      for (let k = 1; k + 1 < t.length; k++) if (t[k]!.c === " " && t[k + 1]!.c.trim()) out.push((t[k + 1]!.ox - t[k]!.ox) / t[k]!.size);
+      return out;
+    };
+    const lastAdv = advances(lines[lines.length - 1]!);
+    const all = lines.flatMap(advances);
+    if (lastAdv.length > 0) naturalSpace = median(lastAdv);
+    else if (all.length > 0) naturalSpace = Math.min(...all);
+  }
+
+  // Content.
+  const inlines: Inline[] = [];
+  const tabs: TabStop[] = [];
+  const spacing = new Map<StyledChar, number>();
+  const fitLines: StyledChar[][] = [];
+  const softHyphenAfter: boolean[] = [];
+  let anyRtl = false;
+  let pendingLeader: TabStop["leader"] = "none";
+  lines.forEach((line, li) => {
+    let chars = trimmed(line);
+    if (li === 0 && marker) {
+      // Drop the marker; numbering or an explicit marker run is added below.
+      chars = chars.filter((ch) => ch.x0 >= marker.textX - 0.5);
+      const markerStyle = styleOf(marker.char, line.baseline, ctx.run.fallbackFont);
+      const markerText = markerStyle.font === "Symbol" && SYMBOL_PUA[marker.text] ? SYMBOL_PUA[marker.text]! : marker.text;
+      inlines.push({ type: "text", text: markerText, style: markerStyle }, { type: "tab", style: markerStyle });
+    }
+    const rtl = isRtlText(chars);
+    anyRtl ||= rtl;
+    const segs = rtl ? [logicalOrder(chars)] : segments(chars);
+    fitLines.push(chars);
+    softHyphenAfter.push(false);
+    const opts: RunOptions = { ...ctx.run, baseline: line.baseline, justified: align === "both", naturalSpace, spacingOut: spacing };
+    segs.forEach((seg, si) => {
+      if (si > 0) {
+        const text = seg.map((ch) => ch.c).join("");
+        if (LEADER_RE.test(text) && si < segs.length - 1) {
+          pendingLeader = /_/.test(text) ? "underscore" : /-/.test(text) ? "hyphen" : "dot";
+          return;
+        }
+        const segLeft = seg[0]!.x0;
+        const segRight = seg[seg.length - 1]!.x1;
+        const atRight = c.x1 - segRight < 4 && si === segs.length - 1;
+        tabs.push({ pos: atRight ? c.x1 - c.x0 : segLeft - c.x0, align: atRight ? "right" : "left", leader: pendingLeader });
+        pendingLeader = "none";
+        inlines.push({ type: "tab", style: styleOf(seg[0]!, line.baseline, ctx.run.fallbackFont) });
+      }
+      for (const piece of mathPieces(seg, line.baseline)) {
+        if (piece.math) {
+          const lead = piece.chars.find((ch) => ch.c.trim() && !ch.math) ?? piece.chars[0]!;
+          inlines.push({ type: "math", nodes: mathFromChars(piece.chars, line.baseline), display: false, size: line.size, color: lead.color });
+        } else inlines.push(...charsToInlines(piece.chars, opts));
+      }
+    });
+    // Join with the next line.
+    if (li < lines.length - 1) {
+      const last = chars[chars.length - 1];
+      const nextFirst = trimmed(lines[li + 1]!)[0];
+      if (!last || !nextFirst) return;
+      const tail = inlines[inlines.length - 1];
+      if (last.c === "-" && /\p{Ll}/u.test(nextFirst.c) && tail && tail.type === "text" && tail.text.endsWith("-")) {
+        tail.text = tail.text.slice(0, -1);
+        inlines.push({ type: "softHyphen", style: tail.style });
+        softHyphenAfter[li] = true;
+      } else if (!CJK.test(last.c) && !CJK.test(nextFirst.c) && last.c !== "-" && last.c !== "/") {
+        const style = styleOf(last, line.baseline, ctx.run.fallbackFont);
+        style.underline = last.underline && nextFirst.underline ? style.underline : "none";
+        style.charSpacing = 0;
+        style.position = 0;
+        inlines.push({ type: "text", text: " ", style });
+      }
+    }
+  });
+  p.inlines = mergeTextRuns(inlines);
+  p.tabs = tabs;
+  if (marker) {
+    p.tabs = p.tabs.filter((t) => Math.abs(t.pos - (marker.textX - c.x0)) > 0.5);
+    p.tabs.unshift({ pos: marker.textX - c.x0, align: "left", leader: "none" });
+  }
+
+  // Make Word's greedy wrapping break lines where the PDF does.
+  if (tabs.length === 0 && !anyRtl) {
+    const full = c.x1 - c.x0 - p.indentLeft - p.indentRight;
+    const fit = fitLineBreaks({
+      lines: fitLines,
+      spacing,
+      firstWidth: marker ? full : full - p.firstLine,
+      restWidth: full,
+      metrics: ctx.run.metrics,
+      softHyphenAfter,
+    });
+    if (fit) {
+      if (fit.widen !== 0) {
+        if (align === "center") {
+          p.indentLeft -= fit.widen / 2;
+          p.indentRight -= fit.widen / 2;
+        } else if (align === "right") p.indentLeft -= fit.widen;
+        else p.indentRight -= fit.widen;
+      }
+      if (fit.spacing !== 0) addSpacing(p.inlines, fit.spacing);
+    }
+  }
+
+  if (anyRtl && isRtlText(lines.flatMap(trimmed))) {
+    // Start/end swap for right-to-left paragraphs.
+    p.bidi = true;
+    p.align = p.align === "left" ? "right" : p.align === "right" ? "left" : p.align;
+    [p.indentLeft, p.indentRight] = [p.indentRight, p.indentLeft];
+    p.tabs = [];
+  }
+  // Empty-paragraph height and the paragraph mark follow the first character's style.
+  const fc = trimmed(first)[0];
+  if (fc) {
+    const ms = styleOf(fc, first.baseline, ctx.run.fallbackFont);
+    ms.underline = "none";
+    ms.position = 0;
+    ms.shading = null;
+    p.markStyle = ms;
+  }
+  const textChars = lines.flatMap(trimmed).filter((ch) => ch.c.trim());
+  ctx.meta.set(p, {
+    size: first.size,
+    bold: textChars.length > 0 && textChars.every((ch) => ch.font.bold),
+    chars: textChars.length,
+    lines: lines.length,
+    list: marker,
+    firstLine: first,
+    lastLine: lines[lines.length - 1]!,
+  });
+  return { paragraph: p, top: wordTop, bottom };
+}
+
+/** Joins adjacent text runs with identical style. */
+function mergeTextRuns(inlines: Inline[]): Inline[] {
+  const out: Inline[] = [];
+  for (const i of inlines) {
+    const prev = out[out.length - 1];
+    if (prev && prev.type === "text" && i.type === "text" && JSON.stringify(prev.style) === JSON.stringify(i.style)) {
+      prev.text += i.text;
+    } else if (i.type === "link") {
+      out.push({ ...i, children: mergeTextRuns(i.children) });
+    } else out.push(i.type === "text" ? { ...i } : i);
+  }
+  return out;
+}
+
+/** A display equation: Word display maths centred in the paragraph, number at the right margin. */
+function buildDisplayMath(line: Line, c: Container, cursor: number, ctx: FlowContext): BuiltParagraph {
+  const p = ctx.emptyParagraph();
+  let chars = trimmed(line);
+  const eq = equationNumber(chars, c);
+  if (eq) chars = eq.body;
+  const lead = chars.find((ch) => ch.c.trim() && !ch.math) ?? chars[0]!;
+  p.inlines = [{ type: "math", nodes: mathFromChars(chars, line.baseline), display: true, size: line.size, color: lead.color }];
+  p.align = "center";
+  p.line = { rule: "auto", value: 1 };
+  const top = Math.min(line.bbox[1], ...chars.map((ch) => (ch.math ? ch.y0 : ch.oy - 0.75 * ch.size)));
+  const bottom = Math.max(line.bbox[3], ...chars.map((ch) => (ch.math ? ch.y1 : ch.oy + 0.25 * ch.size)));
+  p.spaceBefore = Math.max(0, Math.round((top - cursor) * 20) / 20);
+  // Centre on the equation itself when it isn't centred in the column.
+  const mid = (c.x0 + c.x1) / 2;
+  const eqMid = (Math.min(...chars.map((ch) => ch.x0)) + Math.max(...chars.map((ch) => ch.x1))) / 2;
+  const shift = eqMid - mid;
+  if (!eq && Math.abs(shift) > 6) {
+    if (shift > 0) p.indentLeft = 2 * shift;
+    else p.indentRight = -2 * shift;
+  }
+  ctx.meta.set(p, { size: line.size, bold: false, chars: chars.length, lines: 1, list: null, firstLine: line, lastLine: line });
+  const built: BuiltParagraph = { paragraph: p, top: cursor + p.spaceBefore, bottom: cursor + p.spaceBefore + (bottom - top) };
+  if (eq) built.equationNumber = charsToInlines(eq.number, { ...ctx.run, baseline: line.baseline, justified: false });
+  return built;
+}

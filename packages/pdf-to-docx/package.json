@@ -1,0 +1,21 @@
+{
+  "name": "pdf-to-docx",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Converts PDF to editable DOCX. Uses mupdf to read the PDF and writes OOXML directly. Has no app or DOM dependencies.",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./mime": "./src/mime.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p .",
+    "convert": "node scripts/convert.ts"
+  },
+  "peerDependencies": {
+    "mupdf": "^1.28.0"
+  },
+  "dependencies": {
+    "fflate": "^0.8.2"
+  }
+}

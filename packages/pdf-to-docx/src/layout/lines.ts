@@ -40,6 +40,12 @@ export function isBulletChar(s: string): boolean {
   return s.length === 1 && BULLETS.includes(s);
 }
 
+/** A symbol font's glyph (Wingdings, Symbol put theirs at U+F021-F0FF). At the start of a line it is a bullet. */
+export function isSymbolBullet(s: string): boolean {
+  const cp = s.length === 1 ? s.charCodeAt(0) : 0;
+  return cp >= 0xf021 && cp <= 0xf0ff;
+}
+
 export function lineText(line: Line): string {
   return line.chars.map((c) => c.c).join("");
 }
@@ -116,7 +122,8 @@ function makeLine(id: number, group: Fragment[]): Line {
   const firstInk = chars.findIndex((c) => c.c.trim());
   const b = chars[firstInk];
   const after = chars[firstInk + 1];
-  if (b && after && isBulletChar(b.c) && after.c.trim() && after.x0 - b.x1 > 0.1 * Math.min(b.size, after.size)) {
+  // Symbol fonts (Wingdings, Symbol) put their bullets in the private use area U+F000-F0FF.
+  if (b && after && (isBulletChar(b.c) || isSymbolBullet(b.c)) && after.c.trim() && after.x0 - b.x1 > 0.1 * Math.min(b.size, after.size)) {
     chars.splice(firstInk + 1, 0, { ...b, c: " ", x0: b.x1, x1: after.x0, ox: b.x1 });
   }
   // The line's size: the largest one with a fair share of its characters (in maths, the
@@ -144,6 +151,40 @@ function makeLine(id: number, group: Fragment[]): Line {
   let bn = -1;
   for (const [b, n] of bl) if (n > bn) [baseline, bn] = [b, n];
   return { id, bbox, baseline, size, chars, dir: [1, 0] };
+}
+
+/**
+ * Interleaves two lines' characters by position without reordering either line: a ligature's
+ * zero-width second letter can sit a hair right of the next glyph ("fl" + "o" must not read "folw").
+ * With `spaces`, a word-sized gap where the two lines meet reads as a space (when `spaces` says
+ * so for the two characters on either side).
+ */
+export function mergeChars(
+  a: StyledChar[],
+  b: StyledChar[],
+  spaces: boolean | ((prev: StyledChar, next: StyledChar) => boolean) = false,
+  maxGap = 0.8,
+): StyledChar[] {
+  const out: StyledChar[] = [];
+  let i = 0;
+  let j = 0;
+  let prevFromA: boolean | null = null;
+  while (i < a.length || j < b.length) {
+    const fromA = j >= b.length || (i < a.length && a[i]!.x0 <= b[j]!.x0);
+    const next = fromA ? a[i++]! : b[j++]!;
+    const prev = out[out.length - 1];
+    if (spaces && prev && prevFromA !== null && prevFromA !== fromA && prev.c.trim() && next.c.trim()) {
+      const size = Math.min(prev.size, next.size);
+      const gap = next.x0 - prev.x1;
+      if (gap > 0.15 * size && gap <= maxGap * size && (spaces === true || spaces(prev, next))) {
+        const { math: _m, footnote: _f, footnoteRest: _r, ...plain } = prev;
+        out.push({ ...plain, c: " ", x0: prev.x1, x1: next.x0, ox: prev.x1 });
+      }
+    }
+    out.push(next);
+    prevFromA = fromA;
+  }
+  return out;
 }
 
 /** Vertical overlap ratio of two lines relative to the shorter one. */

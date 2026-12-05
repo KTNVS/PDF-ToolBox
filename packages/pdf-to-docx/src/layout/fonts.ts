@@ -1,6 +1,7 @@
 import type { Font } from "mupdf";
 import type { MuPdf } from "../extract/mupdfLoader.ts";
-import type { FontInfo } from "../model.ts";
+import { isMathKind } from "../extract/texfonts.ts";
+import type { EmbeddedFace, FontInfo } from "../model.ts";
 
 export interface MappedFont {
   /** Family name written to the DOCX. */
@@ -17,6 +18,13 @@ export interface MappedFont {
   descent: number;
   /** Symbol fonts whose private-use code points must be kept as they are. */
   symbol: boolean;
+  /** The PDF's own font, embedded in the DOCX, when the text uses it. */
+  embedded: EmbeddedFace | null;
+  /**
+   * Word's space width at size 1 for an Office font: where the PDF used the same font, its other
+   * advances are the PDF's, but its spaces may be stretched by justification or word spacing.
+   */
+  space: number | null;
 }
 
 interface Rule {
@@ -28,6 +36,8 @@ interface Rule {
   substitute: boolean;
   descent?: number;
   symbol?: boolean;
+  /** Space width at size 1 (measured from the Office font). */
+  space?: number;
 }
 
 const RULES: Rule[] = [
@@ -40,37 +50,37 @@ const RULES: Rule[] = [
   { test: /cambriamath|cambria math/i, family: "Cambria Math", metrics: null, substitute: false },
   { test: /^(cmsy|cmex|msam|msbm|stix|eusm|rsfs|lmmathsymbols|lmmathextension|cmbsy|mathdesign)/i, family: "Cambria Math", metrics: null, substitute: true },
   { test: /arialnarrow|arial narrow/i, family: "Arial Narrow", metrics: null, substitute: false },
-  { test: /arialblack|arial black/i, family: "Arial Black", metrics: null, substitute: false },
+  { test: /arialblack|arial black/i, family: "Arial Black", metrics: null, substitute: false, space: 0.3335 },
   { test: /arialunicode/i, family: "Arial Unicode MS", metrics: null, substitute: false },
-  { test: /^arial|arialmt/i, family: "Arial", metrics: "Helvetica", substitute: false, descent: 0.212 },
-  { test: /helvetica|liberationsans|nimbussans|arimo|nimbus ?sans/i, family: "Arial", metrics: "Helvetica", substitute: true, descent: 0.212 },
-  { test: /timesnewroman|times new roman/i, family: "Times New Roman", metrics: "Times", substitute: false, descent: 0.216 },
-  { test: /^times|liberationserif|nimbusrom|tinos|texgyretermes|nimbus ?roman/i, family: "Times New Roman", metrics: "Times", substitute: true, descent: 0.216 },
-  { test: /couriernew|courier new/i, family: "Courier New", metrics: "Courier", substitute: false, descent: 0.3 },
-  { test: /courier|liberationmono|nimbusmono|cousine|texgyrecursor/i, family: "Courier New", metrics: "Courier", substitute: true, descent: 0.3 },
-  { test: /calibri|carlito/i, family: "Calibri", metrics: null, substitute: false, descent: 0.25 },
-  { test: /cambria|caladea/i, family: "Cambria", metrics: null, substitute: false, descent: 0.222 },
-  { test: /candara/i, family: "Candara", metrics: null, substitute: false },
-  { test: /consolas/i, family: "Consolas", metrics: null, substitute: false, descent: 0.26 },
-  { test: /constantia/i, family: "Constantia", metrics: null, substitute: false },
-  { test: /corbel/i, family: "Corbel", metrics: null, substitute: false },
-  { test: /georgia/i, family: "Georgia", metrics: null, substitute: false, descent: 0.219 },
-  { test: /verdana/i, family: "Verdana", metrics: null, substitute: false, descent: 0.21 },
-  { test: /tahoma/i, family: "Tahoma", metrics: null, substitute: false, descent: 0.207 },
-  { test: /trebuchet/i, family: "Trebuchet MS", metrics: null, substitute: false, descent: 0.222 },
+  { test: /^arial|arialmt/i, family: "Arial", metrics: "Helvetica", substitute: false, descent: 0.212, space: 0.2778 },
+  { test: /helvetica|liberationsans|nimbussans|arimo|nimbus ?sans/i, family: "Arial", metrics: "Helvetica", substitute: true, descent: 0.212, space: 0.2778 },
+  { test: /timesnewroman|times new roman/i, family: "Times New Roman", metrics: "Times", substitute: false, descent: 0.216, space: 0.25 },
+  { test: /^times|liberationserif|nimbusrom|tinos|texgyretermes|nimbus ?roman/i, family: "Times New Roman", metrics: "Times", substitute: true, descent: 0.216, space: 0.25 },
+  { test: /couriernew|courier new/i, family: "Courier New", metrics: "Courier", substitute: false, descent: 0.3, space: 0.6001 },
+  { test: /courier|liberationmono|nimbusmono|cousine|texgyrecursor/i, family: "Courier New", metrics: "Courier", substitute: true, descent: 0.3, space: 0.6001 },
+  { test: /calibri|carlito/i, family: "Calibri", metrics: null, substitute: false, descent: 0.25, space: 0.2261 },
+  { test: /cambria|caladea/i, family: "Cambria", metrics: null, substitute: false, descent: 0.222, space: 0.2202 },
+  { test: /candara/i, family: "Candara", metrics: null, substitute: false, space: 0.2168 },
+  { test: /consolas/i, family: "Consolas", metrics: null, substitute: false, descent: 0.26, space: 0.5498 },
+  { test: /constantia/i, family: "Constantia", metrics: null, substitute: false, space: 0.251 },
+  { test: /corbel/i, family: "Corbel", metrics: null, substitute: false, space: 0.2002 },
+  { test: /georgia/i, family: "Georgia", metrics: null, substitute: false, descent: 0.219, space: 0.2412 },
+  { test: /verdana/i, family: "Verdana", metrics: null, substitute: false, descent: 0.21, space: 0.3516 },
+  { test: /tahoma/i, family: "Tahoma", metrics: null, substitute: false, descent: 0.207, space: 0.3125 },
+  { test: /trebuchet/i, family: "Trebuchet MS", metrics: null, substitute: false, descent: 0.222, space: 0.3013 },
   { test: /segoeuisymbol/i, family: "Segoe UI Symbol", metrics: null, substitute: false },
   { test: /segoeuiemoji/i, family: "Segoe UI Emoji", metrics: null, substitute: false },
-  { test: /segoe ?ui/i, family: "Segoe UI", metrics: null, substitute: false, descent: 0.25 },
+  { test: /segoe ?ui/i, family: "Segoe UI", metrics: null, substitute: false, descent: 0.25, space: 0.2739 },
   { test: /garamond|ebgaramond/i, family: "Garamond", metrics: null, substitute: false },
-  { test: /bookantiqua|palatino|palladio|texgyrepagella|urwpalladio/i, family: "Palatino Linotype", metrics: null, substitute: false },
+  { test: /bookantiqua|palatino|palladio|texgyrepagella|urwpalladio/i, family: "Palatino Linotype", metrics: null, substitute: false, space: 0.25 },
   { test: /centurygothic|avantgarde|texgyreadventor/i, family: "Century Gothic", metrics: null, substitute: false },
   { test: /bookman|texgyrebonum/i, family: "Bookman Old Style", metrics: null, substitute: false },
   { test: /centuryschoolbook|newcenturyschlbk|texgyreschola/i, family: "Century Schoolbook", metrics: null, substitute: false },
-  { test: /comicsans/i, family: "Comic Sans MS", metrics: null, substitute: false },
-  { test: /impact/i, family: "Impact", metrics: null, substitute: false },
-  { test: /lucidaconsole/i, family: "Lucida Console", metrics: null, substitute: false },
-  { test: /lucidasans/i, family: "Lucida Sans Unicode", metrics: null, substitute: false },
-  { test: /franklingothic/i, family: "Franklin Gothic Medium", metrics: null, substitute: false },
+  { test: /comicsans/i, family: "Comic Sans MS", metrics: null, substitute: false, space: 0.2988 },
+  { test: /impact/i, family: "Impact", metrics: null, substitute: false, space: 0.1763 },
+  { test: /lucidaconsole/i, family: "Lucida Console", metrics: null, substitute: false, space: 0.6025 },
+  { test: /lucidasans/i, family: "Lucida Sans Unicode", metrics: null, substitute: false, space: 0.3164 },
+  { test: /franklingothic/i, family: "Franklin Gothic Medium", metrics: null, substitute: false, space: 0.25 },
   { test: /gillsans/i, family: "Gill Sans MT", metrics: null, substitute: false },
   { test: /gothic|msgothic|ms-gothic/i, family: "MS Gothic", metrics: null, substitute: false },
   { test: /mincho/i, family: "MS Mincho", metrics: null, substitute: false },
@@ -81,9 +91,9 @@ const RULES: Rule[] = [
   { test: /batang|gulim|dotum/i, family: "Batang", metrics: null, substitute: false },
   { test: /meiryo/i, family: "Meiryo", metrics: null, substitute: false },
   // TeX fonts: map to the closest Office family and correct widths.
-  { test: /^(cmtt|lmmono|sfti|sftt)/i, family: "Courier New", metrics: "Courier", substitute: true, descent: 0.3 },
-  { test: /^(cmss|lmsans|sfss)/i, family: "Arial", metrics: "Helvetica", substitute: true, descent: 0.212 },
-  { test: /^(cm|lmroman|sfrm|sfbx|sfit|sfsl|ec[a-z]{2}\d)/i, family: "Times New Roman", metrics: "Times", substitute: true, descent: 0.216 },
+  { test: /^(cmtt|lmmono|sfti|sftt)/i, family: "Courier New", metrics: "Courier", substitute: true, descent: 0.3, space: 0.6001 },
+  { test: /^(cmss|lmsans|sfss)/i, family: "Arial", metrics: "Helvetica", substitute: true, descent: 0.212, space: 0.2778 },
+  { test: /^(cm|lmroman|sfrm|sfbx|sfit|sfsl|ec[a-z]{2}\d)/i, family: "Times New Roman", metrics: "Times", substitute: true, descent: 0.216, space: 0.25 },
 ];
 
 const DEFAULT_DESCENT = 0.22;
@@ -96,23 +106,80 @@ function familyRule(info: FontInfo): Rule {
   return { test: /./, family: "Arial", metrics: "Helvetica", substitute: true, descent: 0.212 };
 }
 
-const mapCache = new Map<FontInfo, MappedFont>();
+const mapCache = new WeakMap<FontInfo, MappedFont>();
+
+const squash = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
+
+/**
+ * Whether the PDF font should be embedded rather than mapped: it isn't the Office font it maps to
+ * (Word has those), a symbol font (Word's symbol encoding differs) or a maths font (equations use
+ * Cambria Math).
+ */
+function embeds(info: FontInfo, rule: Rule): boolean {
+  if (!info.embed || rule.symbol || rule.family === "Cambria Math" || isMathKind(info.tex)) return false;
+  // "Trebuchet-BoldItalic" is Trebuchet MS, "GillSans" is Gill Sans MT.
+  return !squash(info.name).includes(squash(rule.family.replace(/\s+(MS|MT|PS)$/, "")));
+}
 
 export function mapFont(info: FontInfo): MappedFont {
   let m = mapCache.get(info);
   if (!m) {
     const rule = familyRule(info);
-    m = {
-      family: rule.family,
-      bold: info.bold,
-      italic: info.italic,
-      metrics: rule.substitute ? rule.metrics : null,
-      descent: rule.descent ?? DEFAULT_DESCENT,
-      symbol: rule.symbol ?? false,
-    };
+    const face = embeds(info, rule) ? info.embed!.face() : null;
+    if (face && !face.fallback) {
+      const generic = rule.metrics === "Courier" || info.mono ? "modern" : rule.metrics === "Times" || info.serif ? "roman" : "swiss";
+      face.fallback = { family: rule.family, generic };
+    }
+    m = face
+      ? { family: face.family, bold: face.bold, italic: face.italic, metrics: null, descent: face.descent, symbol: false, embedded: face, space: null }
+      : {
+          family: rule.family,
+          bold: info.bold,
+          italic: info.italic,
+          metrics: rule.substitute ? rule.metrics : null,
+          descent: rule.descent ?? DEFAULT_DESCENT,
+          symbol: rule.symbol ?? false,
+          embedded: null,
+          space: rule.space ?? null,
+        };
     mapCache.set(info, m);
   }
   return m;
+}
+
+/**
+ * The size Word renders a run at: DOCX sizes are whole half points, so a PDF's 9.695pt text is
+ * 9.5pt in Word. Widths for Word layout are advances times this size, never the PDF's.
+ */
+export const wordSize = (pt: number): number => Math.max(1, Math.round(pt * 2) / 2);
+
+/**
+ * Scales an advance measured in the PDF to Word's size, for text in the font Word will use.
+ * Producers write sizes just off the half point for text they laid out on it (Word's own PDF
+ * export gives 11.04 for 11pt), so sizes within 1% count as equal.
+ */
+export function sizeRatio(pt: number): number {
+  const r = wordSize(pt) / pt;
+  return Math.abs(r - 1) < 0.01 ? 1 : r;
+}
+
+/** Word draws a small-caps lowercase letter as its capital at about this fraction of the size. */
+export const SMALL_CAPS_SCALE = 0.8;
+
+/** Like `wordAdvance`, for a character that may be set in small caps. */
+export function charAdvance(m: MappedFont, metrics: Metrics, c: { c: string; smallCaps?: boolean }): number | null {
+  const upper = c.c.toUpperCase();
+  if (!c.smallCaps || upper === c.c) return wordAdvance(m, metrics, c.c);
+  const w = wordAdvance(m, metrics, upper);
+  return w === null ? null : w * SMALL_CAPS_SCALE;
+}
+
+/** Width of a character at size 1 as Word will lay it out, when known. */
+export function wordAdvance(m: MappedFont, metrics: Metrics, ch: string): number | null {
+  if (m.embedded) return m.embedded.advance(ch);
+  if (m.metrics) return metrics.advance(m.metrics, m.bold, m.italic, ch);
+  if (ch === " " && m.space !== null) return m.space;
+  return null;
 }
 
 /** Measures text in the base-14 fonts that stand in for Arial, Times New Roman and Courier New. */

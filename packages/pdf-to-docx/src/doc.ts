@@ -1,3 +1,5 @@
+import type { FontFallback } from "./model.ts";
+
 /**
  * The Word document tree produced by layout and consumed by the OOXML writer.
  * Lengths are in points unless a name says otherwise. Positions for anchored
@@ -62,7 +64,15 @@ export type Inline =
   /** The footnote's own number at the start of its text (inside the footnote). */
   | { type: "footnoteMark"; mark: string | null; style: RunStyle }
   /** An equation. `display` ones fill their paragraph (Word display maths). */
-  | { type: "math"; nodes: MathNode[]; display: boolean; size: number; color: string };
+  | {
+      type: "math";
+      nodes: MathNode[];
+      display: boolean;
+      size: number;
+      color: string;
+      /** Where the equation is drawn on its PDF page (x0, y0, x1, y1), for writers that show it as an image. */
+      box?: [number, number, number, number];
+    };
 
 export interface TabStop {
   /** Distance from the text column's left edge. */
@@ -325,4 +335,17 @@ export interface WordDocument {
   defaults: { font: string; size: number; color: string };
   lists: ListDef[];
   properties: { title: string | null; author: string | null; subject: string | null; keywords: string | null };
+  /** TrueType fonts to embed: the PDF's own typefaces, one file per family style. */
+  fonts: EmbeddedFontFile[];
+}
+
+export interface EmbeddedFontFile {
+  family: string;
+  bold: boolean;
+  italic: boolean;
+  fixedPitch: boolean;
+  /** TrueType font bytes. */
+  data: Uint8Array;
+  /** What to show instead where the embedded font can't be used. */
+  fallback: FontFallback | null;
 }

@@ -13,6 +13,7 @@ import { DOCX_MIME } from "pdf-to-docx/mime"; // tiny; doesn't load the converte
 const { docx } = await convertPdfToDocx(pdfBytes, {
   pages: [0, 1],           // 0-based; default all
   includeMetadata: true,   // title/author/subject/keywords
+  embedFonts: true,        // embed the PDF's own fonts where Word has no such font
   onProgress: (done, total) => {},
   signal,                  // AbortSignal
 });
@@ -27,15 +28,24 @@ new Blob([docx], { type: DOCX_MIME });
    - links, metadata and the outline
 
    Everything goes into `PageModel` (`src/model.ts`), in points with a top-left origin. Pages over 22 in are scaled down to Word's limit.
-2. **Layout** (`src/layout/`) recovers structure and builds a `WordDocument` (`src/doc.ts`):
+
+   `extract/fonts.ts` collects the PDF's embedded font programs and the glyph that drew each character, matched by font and origin from the device's text walk. Ligature glyphs are left out.
+2. **Fonts** (`src/fontfile/`) rebuild those programs as TrueType fonts for the DOCX:
+   - It reads TrueType/OpenType (`sfnt.ts`, with composites flattened), bare CFF including CID-keyed fonts (`cff.ts`, a Type 2 charstring interpreter), and Type 1 (`type1.ts`, eexec decryption, flex and seac).
+   - Cubic outlines become quadratic ones (`outline.ts`).
+   - `ttf.ts` writes an unhinted TrueType subset. Its cmap holds the characters as the converter outputs them (TeX codes already decoded), and its advances are the PDF's widths. The space glyph is synthesised when the PDF never drew one.
+   - Fonts are grouped into Word's four-style families. Names come from the name table, the CFF/Type 1 FamilyName and Weight, or the PostScript name. TeX fonts get their own names (cmbx12 becomes "CM Roman 12" Bold). Subsets of the same font are merged.
+   - It skips fonts Word already has (the PDF font is the Office font it maps to), symbol and maths fonts, Type 3 fonts, blank "glyphless" OCR fonts, and fonts whose OS/2 `fsType` forbids editable embedding (restricted, or preview & print only).
+   - `docx/fonts.ts` obfuscates them (ECMA-376 17.8.1) into `word/fonts/*.odttf` and writes `fontTable.xml`. Each family carries an `altName` (the Office font it would otherwise map to) and a generic class, for viewers that can't use embedded fonts.
+3. **Layout** (`src/layout/`) recovers structure and builds a `WordDocument` (`src/doc.ts`):
    - `lines`: same-baseline fragments become visual lines. Bullets drawn as vector dots become bullet characters.
    - `graphics` / `decorations`: rules and boxes are classified. Rules under or through text become underline or strike-through, and small boxes behind text become highlight.
    - `tables`: ruled grids with merged cells, booktabs tables (horizontal rules only), and tables made only of cell shading. Borders and fills come from the vector graphics.
    - `figures`: remaining graphics are clustered into figures, and labels and rotated text are absorbed. A figure becomes a Word group of shapes, pictures and text boxes. It is rasterised only when shapes can't reproduce it (shadings, soft masks, clipped paths, huge plots).
    - `flow`: XY-cut segmentation into columns and grids, which become layout tables.
-   - `paragraphs`: alignment, indents, exact line pitch, spacing, tab stops, leaders, soft hyphens and right-to-left text.
-   - `fit`: nudges width and letter spacing so Word's greedy wrapping breaks lines where the PDF does.
-   - `fonts`: maps PDF fonts to Office families, and corrects widths with metric-compatible base-14 metrics.
+   - `paragraphs`: alignment, indents, exact line pitch, spacing, tab stops, leaders, soft hyphens and right-to-left text. A justified block narrower than the column (an indented abstract or quotation) is found from lines sharing both edges, allowing for punctuation that margin kerning pushes past the edge.
+   - `fit`: nudges width and letter spacing so Word's greedy wrapping breaks lines where the PDF does. It simulates Word: its fonts at its half-point sizes (9.695pt text is 9.5pt in Word), and in justified paragraphs spaces that squeeze by up to 20% to fit a word (LibreOffice squeezes 25%; a fit must hold for both). TeX's paragraph-wide line breaking can leave one line loose and the next tight, which no single setting fits. Each line then gets its own letter spacing.
+   - `fonts`: uses the embedded font where there is one to embed. Otherwise it maps the PDF font to an Office family and corrects widths with metric-compatible base-14 metrics. Run letter spacing is computed from the widths Word will use either way.
    - `math`: rebuilds mathematics as Word equations (OMML). It decodes TeX's font encodings (`extract/texfonts.ts`), then builds accents, radicals, fractions (innermost first) and big operators with limits from glyph geometry and rules. Each row's baselines are parsed into sub- and superscripts. Display lines become equation paragraphs; a numbered one is a borderless three-cell row so the number sits at the right margin. Inline maths becomes an equation only where it has structure; plain symbols stay text runs so prose wraps as in the PDF.
    - `lists`: turns markers into real Word numbering.
    - `headerFooter`: repeated top/bottom text becomes header and footer parts, with PAGE and NUMPAGES fields.
@@ -43,33 +53,59 @@ new Blob([docx], { type: DOCX_MIME });
    - `pages`: rejoins what a natural page break cut, both a paragraph and a table that continues with the same columns. A header row repeated on the next page becomes Word's repeating header row.
    - `flow` (columns): newspaper columns that start and end on one page become a Word section with columns and column breaks. Columns cut by a page edge stay a borderless table.
    - `footnotes`: smaller text at the foot of a page, each note starting with a mark that also appears raised in the body, becomes Word footnotes. They're auto-numbered when the PDF numbers them 1, 2, 3...; otherwise the original marks are kept. A page whose notes can't all be matched keeps them as text.
-3. **Write** (`src/docx/`). Hand-written WordprocessingML, zipped with fflate.
+4. **Write** (`src/docx/`). Hand-written WordprocessingML, zipped with fflate. The same `WordDocument` also feeds:
+   - `src/odt/`: OpenDocument text. Sections become master pages (or column sections), equations become formula objects (MathML), and the PDF's fonts are embedded. `settings.xml` carries the compatibility options LibreOffice sets for an imported DOCX, and justified paragraphs get its word-spacing minimum, so lines break as the layout fitted them for Word.
+   - `src/markdown/`: GitHub-flavoured Markdown with LaTeX maths (`$…$`, `$$…$$`), pipe tables and images under `images/`.
+   - `src/text/`: plain text in reading order, equations as Unicode, footnotes at the end.
+   - `src/json/`: every page broken into its elements (see JSON below).
+   - The images export renders every page to PNG, JPEG or SVG (text as shapes) with mupdf, in a zip; WebP goes through an `encode` callback the caller supplies (the app uses `OffscreenCanvas`).
+   - `src/slides/`: `build.ts` lays each page out as a slide (`SlideDeck`, positioned text frames, tables and drawings), written by `pptx.ts` (PresentationML) and `odp.ts` (OpenDocument presentation, reusing the ODT paragraphs).
+   - `src/export/print.ts`: print mode, one image per page, for every format.
 
 Vertical placement uses exact line spacing. A line box of height L puts its baseline `descent` above its bottom, and each paragraph's space-before reproduces the PDF's baseline positions (`layout/vertical.ts`).
 
+## JSON
+
+`format: "json"` writes `{ format: "pdf-toolbox/document", version: 1, metadata, defaults, pages }`. Each page has its `page` number, `width` and `height` (points) and `elements` in reading order. Every element has a `box` (`[x0, y0, x1, y1]`, points from the page's top-left):
+
+- `heading` (`level`, `text`, `runs`), `paragraph` (`text`, `align`, `runs`), `listItem` (`level`, `label`, `ordered`, `text`, `runs`), and `header` / `footer` for the page's running header and footer.
+- `equation` (`latex`) for display maths; inline maths is `$…$` in `text` and `{ math }` in `runs`.
+- `table` (`rows` of `{ text, colSpan?, rowSpan? }`; merged-over cells are left out) and `image` (`description` when the PDF gives one).
+
+A run is `{ text }` plus only what differs from `defaults`: `font`, `size`, `bold`, `italic`, `underline`, `strike`, `smallCaps`, `script` (`"super"` / `"sub"`), `color`, `link`.
+
 ## Known limits
 
-- Fonts aren't embedded. Unusual fonts are substituted, with width correction where metrics are known (Arial, Times New Roman and Courier New stand-ins).
+- Fonts are embedded only where the PDF embeds a usable program. Type 3 fonts (Chrome writes OpenType CFF and variable fonts this way), fonts the PDF doesn't embed and fonts whose licence forbids editable embedding fall back to Office fonts. The embedded fonts are subsets: characters the PDF never used fall back to another font when typed. Hinting is dropped. Ligature glyphs are not kept, so "fi" is drawn as two letters.
+- Word for Windows and Mac load embedded fonts. Microsoft says documents with embedded fonts display on every Office platform, but Word for the web hasn't been tested here. Where a viewer ignores them, the font table's `altName` points it to the Office font the converter would otherwise have used.
 - Scanned pages without a text layer stay images, because there is no OCR. Pages with an OCR text layer keep the text and drop the scan.
 - Maths: fractions, radicals, scripts, accents, n-ary operators with limits and delimiters become Word equations. Matrices, aligned multi-line environments (each line becomes its own equation) and stretchy delimiter sizing aren't reconstructed.
-- LibreOffice is only an approximate preview for equations. It ignores the equation font size and the double-struck and upright styles, and it crashes on a few very dense maths pages. The files are valid; Word renders them as intended.
+- LibreOffice is only an approximate preview for equations. It ignores the equation font size and the double-struck and upright styles, and it crashes on a few very dense maths pages. The files are valid; Word renders them as intended. Its larger inline equations make lines taller and wider, so maths-heavy papers run a few pages long in the preview (with equations flattened to text, the Attention paper keeps all 15 of its pages).
+- LibreOffice's squeezing of justified lines sometimes misbehaves where a line has a letter-spaced run: it breaks a line early, runs a line past the margin, or (rarely) breaks inside a word.
 - Comments and form fields come through as plain text and drawings. Endnotes stay as text.
 - Columns that continue onto the next page stay borderless tables, not Word columns.
+- ODT: a justified line now and then breaks one word differently from the DOCX in LibreOffice. Equations are formula objects that LibreOffice lays out itself, so they differ more from the PDF than Word's do.
+- Slides (PPTX, ODP): equations become transparent pictures of the PDF's own rendering (300 dpi), with their LaTeX as the picture's description; an inline one leaves a blank of its width in the text. They can't be edited as maths. A line holding a tall inline equation doesn't grow, so the picture can touch the line below.
+- PowerPoint can't embed fonts, so slides fall back to the Office font each PDF font resembles; text then wraps differently where that font is narrower or wider (TeX's Computer Modern, for one). ODP embeds the PDF's fonts. Fonts the PDF only names (not embedded) depend on what the reader has installed, in every format.
+- Markdown has no layout: a table without any rules comes out as separate lines, and page headers and footers stay in the text.
 
 ## Development
 
 Run these from this folder:
 
 ```bash
-node scripts/convert.ts file.pdf [out.docx]        # convert one file
+node scripts/convert.ts file.pdf [out.docx]        # convert one file; out.odt, .md, .pptx or .odp picks the format, --print gives page images
 node scripts/compare.ts outDir a.pdf b.pdf ...     # convert, render the DOCX with LibreOffice, write side-by-side PNGs
 OVERLAY=1 DPI=100 node scripts/compare.ts ...      # also write red/blue overlays of original vs converted
+EMBED=0 node scripts/compare.ts ...                # the same without embedded fonts
+FORMAT=odt node scripts/compare.ts ...             # the same for ODT, PPTX or ODP (one slide per page); PRINT=1 for page images
 node scripts/dump.ts file.pdf [page]               # print the extracted page model
 node scripts/debug-paras.ts file.pdf page          # print the laid-out paragraphs and tables
 node scripts/debug-tables.ts file.pdf page         # print detected table grids
 node scripts/debug-math.ts file.pdf page           # print the equations found, in a LaTeX-like form
 node scripts/debug-mathlines.ts file.pdf page y0 y1 # lines before/after the maths pass in a band
 node scripts/debug-glyphs.ts file.pdf page         # TeX font glyphs and the codes mupdf reports
+node scripts/debug-fonts.ts file.pdf [outDir]      # fonts to embed; with outDir, the .ttf files and a sample image
 node scripts/extract-pages.ts in.pdf out.pdf 3,5   # pull pages into a test file
 ```
 

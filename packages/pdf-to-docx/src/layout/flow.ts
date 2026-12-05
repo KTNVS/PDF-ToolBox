@@ -219,6 +219,53 @@ export function layoutFlow(items: FlowItem[], c: Container, cursor: number, ctx:
   return { blocks, cursor: y };
 }
 
+export interface PlacedParagraph {
+  paragraph: Paragraph;
+  /** The column the paragraph's indents are measured from. */
+  c: Container;
+  /** Top and bottom of the paragraph's line boxes on the page (its space before is 0). */
+  top: number;
+  bottom: number;
+  /** Top of the first line's text, when maths taller than the line raised `top`. */
+  textTop?: number;
+}
+
+/**
+ * Paragraphs found as `layoutFlow` finds them (columns, rows, lists), but each with its own column
+ * and position on the page instead of a place in a flow. For positioned layouts such as slides.
+ */
+export function placedParagraphs(lines: Line[], c: Container, ctx: FlowContext): PlacedParagraph[] {
+  const out: PlacedParagraph[] = [];
+  const visit = (items: FlowItem[], cc: Container) => {
+    const units: Unit[] = [];
+    flatten(xyCut(items), units);
+    for (const u of units) {
+      if (u.kind === "cols") {
+        u.cols.forEach((col, i) => visit(nodeItems(col), { x0: u.bounds[i]![0] - 1, x1: u.bounds[i]![1] + SLACK }));
+        continue;
+      }
+      if (u.kind !== "lines") continue;
+      const built: Paragraph[] = [];
+      for (const para of groupParagraphs(mergeRows(u.lines), cc, ctx.lineRatio)) {
+        // A cursor well above the paragraph, so its top and bottom are its own; its space before
+        // (from that cursor) is then dropped.
+        const b = buildParagraph(para, cc, Math.min(...para.map((l) => l.bbox[1])) - 100, ctx);
+        const p = b.paragraph;
+        if (b.equationNumber) p.inlines.push({ type: "tab", style: emptyRunStyle(ctx.run.fallbackFont) }, ...b.equationNumber);
+        p.spaceBefore = 0;
+        built.push(p);
+        out.push({ paragraph: p, c: cc, top: b.top, bottom: Math.max(b.top + 1, b.bottom), textTop: b.textTop });
+      }
+      assignLists(built, ctx.meta, ctx.lists, ctx.run.fallbackFont);
+    }
+  };
+  visit(
+    lines.map((line) => ({ kind: "line" as const, line, bbox: line.bbox })),
+    c,
+  );
+  return out;
+}
+
 /** Columns of running text: several lines per column, filling most of the column's width. */
 function proseColumns(band: { cols: Node[]; bounds: [number, number][] }): boolean {
   return band.cols.every((col, i) => {
@@ -287,7 +334,7 @@ function layoutTable(band: { cols: Node[]; bounds: [number, number][]; bbox: Rec
   return { table: { type: "table", columns, indent: xs[0]! - c.x0, rows, spaceBefore }, cursor: y };
 }
 
-function ruledTable(t: TableRegion, c: Container, cursor: number, ctx: FlowContext): { table: Table; cursor: number } {
+export function ruledTable(t: TableRegion, c: Container, cursor: number, ctx: FlowContext): { table: Table; cursor: number } {
   const { xs, ys } = t;
   const nR = ys.length - 1;
   const spaceBefore = Math.max(0, ys[0]! - cursor);

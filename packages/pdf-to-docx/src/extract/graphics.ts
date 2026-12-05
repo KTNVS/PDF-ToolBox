@@ -1,6 +1,7 @@
 import type { Color, ColorSpace, Image, Matrix as MuMatrix, Page, Path, StrokeState, Text } from "mupdf";
 import type { Fill, GraphicItem, ImageItem, PathSeg, Point, Rect, Stroke } from "../model.ts";
 import { colorHex } from "./color.ts";
+import { glyphKey, type GlyphHit } from "./fonts.ts";
 import type { MuPdf } from "./mupdfLoader.ts";
 
 interface ClipEntry {
@@ -55,12 +56,15 @@ export interface GraphicsResult {
   items: GraphicItem[];
   /** Rounded origins ("x,y", absolute page coordinates) of glyphs drawn invisibly. */
   invisibleOrigins: Set<string>;
+  /** Visible glyphs by font name and origin (see `glyphKey`). */
+  glyphs: Map<string, GlyphHit[]>;
 }
 
 export function extractGraphics(mupdf: MuPdf, page: Page, offset: Point, pageRect: Rect): GraphicsResult {
   const [ox, oy] = offset;
   const items: GraphicItem[] = [];
   const invisibleOrigins = new Set<string>();
+  const glyphs = new Map<string, GlyphHit[]>();
   const clips: ClipEntry[] = [{ rect: pageRect, complex: false }];
   const groupComplex: boolean[] = [];
   const groupAlpha: number[] = [];
@@ -212,7 +216,34 @@ export function extractGraphics(mupdf: MuPdf, page: Page, offset: Point, pageRec
     });
   };
 
+  // Which glyph drew each character, so its font can be rebuilt with the right outlines.
+  const recordGlyphs = (text: Text, ctm: number[]) => {
+    let last: GlyphHit | null = null;
+    text.walk({
+      showGlyph(font, trm, gid, uni) {
+        if (gid < 0) {
+          // More characters for the previous glyph: a ligature.
+          if (last) last.ligature = true;
+          return;
+        }
+        const [x, y] = apply(ctm, trm[4], trm[5]);
+        const key = glyphKey(font.getName(), x, y);
+        const hit: GlyphHit = { gid, uni, ligature: false };
+        const list = glyphs.get(key);
+        if (list) list.push(hit);
+        else glyphs.set(key, [hit]);
+        last = hit;
+      },
+    });
+  };
+
   const device = new mupdf.Device({
+    fillText(text, ctm) {
+      recordGlyphs(text, ctm);
+    },
+    strokeText(text, _stroke, ctm) {
+      recordGlyphs(text, ctm);
+    },
     fillPath(path, evenOdd, ctm, cs, color, alpha) {
       if (skipping()) return;
       pushPath(walkPath(path, ctm), { color: colorHex(cs, color), alpha: alpha * alphaScale(), evenOdd }, null);
@@ -228,6 +259,7 @@ export function extractGraphics(mupdf: MuPdf, page: Page, offset: Point, pageRec
       clips.push(clipEntryForPath(path, ctm, true));
     },
     clipText(text, ctm) {
+      recordGlyphs(text, ctm);
       clips.push({ rect: textBounds(mupdf, text, ctm), complex: true });
     },
     clipStrokeText(text, _stroke, ctm) {
@@ -303,7 +335,7 @@ export function extractGraphics(mupdf: MuPdf, page: Page, offset: Point, pageRec
     device.close();
     device.destroy();
   }
-  return { items, invisibleOrigins };
+  return { items, invisibleOrigins, glyphs };
 }
 
 function textBounds(mupdf: MuPdf, text: Text, ctm: number[]): Rect {

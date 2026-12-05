@@ -19,6 +19,33 @@ export interface FontInfo {
   serif: boolean;
   /** TeX font family encoding, when the font is a TeX (Computer Modern / AMS / math) font. */
   tex: TexKind | null;
+  /** The PDF's embedded font program, which can be embedded in the DOCX in turn. */
+  embed: EmbedSource | null;
+}
+
+/** A font rebuilt from the PDF's font program for embedding in the DOCX. */
+export interface EmbeddedFace {
+  /** Family name in the DOCX (one of up to four styles of the family). */
+  family: string;
+  bold: boolean;
+  italic: boolean;
+  /** Descent below the baseline as a fraction of the em, as the embedded font declares it. */
+  descent: number;
+  /** Advance width of a character at size 1, or null when the embedded font lacks it. */
+  advance(ch: string): number | null;
+  /** The installed font a viewer should use if it can't load the embedded one (set by layout). */
+  fallback: FontFallback | null;
+}
+
+export interface FontFallback {
+  family: string;
+  /** Generic class, for viewers that substitute by kind. */
+  generic: "roman" | "swiss" | "modern";
+}
+
+export interface EmbedSource {
+  /** The embeddable face, or null when the program can't or may not be embedded. */
+  face(): EmbeddedFace | null;
 }
 
 export interface Char {
@@ -31,6 +58,8 @@ export interface Char {
   /** Pen position (baseline origin). */
   ox: number;
   oy: number;
+  /** A lowercase letter drawn as a small capital. */
+  smallCaps?: boolean;
 }
 
 /** A run of characters with identical style inside one fragment. */

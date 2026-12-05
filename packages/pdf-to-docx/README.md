@@ -48,8 +48,8 @@ new Blob([docx], { type: DOCX_MIME });
    - `fonts`: uses the embedded font where there is one to embed. Otherwise it maps the PDF font to an Office family and corrects widths with metric-compatible base-14 metrics. Run letter spacing is computed from the widths Word will use either way.
    - `math`: rebuilds mathematics as Word equations (OMML). It decodes TeX's font encodings (`extract/texfonts.ts`), then builds accents, radicals, fractions (innermost first) and big operators with limits from glyph geometry and rules. Each row's baselines are parsed into sub- and superscripts. Display lines become equation paragraphs; a numbered one is a borderless three-cell row so the number sits at the right margin. Inline maths becomes an equation only where it has structure; plain symbols stay text runs so prose wraps as in the PDF.
    - `lists`: turns markers into real Word numbering.
-   - `headerFooter`: repeated top/bottom text becomes header and footer parts, with PAGE and NUMPAGES fields.
-   - `document`: pages flow. A section holds every run of pages with the same size and header/footer, with a different first-page header where page 1 lacks it. The bottom margin is the PDF's own text area, so Word breaks pages in the same places. Hard page breaks stay only where a PDF page ended early (slides, chapter ends). It also places drawings: inline when nothing sits beside them, otherwise anchored to the paragraph above them so they move with the text. It also handles headings and bookmarks for internal links.
+   - `headerFooter`: repeated top/bottom text becomes header and footer parts. A number becomes a PAGE field only when it is a whole token that follows the page number on every page (so phone numbers and codes stay text), and NUMPAGES only beside one. Headers that alternate between even and odd pages become Word's even/odd headers. An export of some pages starts the numbering at the first page's own number.
+   - `document`: pages flow. A section holds every run of pages with the same size and header/footer, with a different first-page header where page 1 lacks it. The bottom margin is the PDF's own text area, so Word breaks pages in the same places. Hard page breaks stay only where a PDF page ended early (slides, chapter ends). It also places drawings: inline when nothing sits beside them, otherwise anchored to the paragraph above them so they move with the text. It also handles headings (from the PDF's outline when it has a usable one, otherwise by size and weight, also inside layout tables) and bookmarks for internal links. A page that continues the last one and opens with a figure keeps the figure's space in an empty line that holds the figure, so overflow from the previous page pushes the figure down instead of running under it.
    - `pages`: rejoins what a natural page break cut, both a paragraph and a table that continues with the same columns. A header row repeated on the next page becomes Word's repeating header row.
    - `flow` (columns): newspaper columns that start and end on one page become a Word section with columns and column breaks. Columns cut by a page edge stay a borderless table.
    - `footnotes`: smaller text at the foot of a page, each note starting with a mark that also appears raised in the body, becomes Word footnotes. They're auto-numbered when the PDF numbers them 1, 2, 3...; otherwise the original marks are kept. A page whose notes can't all be matched keeps them as text.
@@ -58,9 +58,9 @@ new Blob([docx], { type: DOCX_MIME });
    - `src/markdown/`: GitHub-flavoured Markdown with LaTeX maths (`$…$`, `$$…$$`), pipe tables and images under `images/`.
    - `src/text/`: plain text in reading order, equations as Unicode, footnotes at the end.
    - `src/json/`: every page broken into its elements (see JSON below).
-   - The images export renders every page to PNG, JPEG or SVG (text as shapes) with mupdf, in a zip; WebP goes through an `encode` callback the caller supplies (the app uses `OffscreenCanvas`).
+   - The images export renders every page to PNG, JPEG or SVG (text as shapes) with mupdf, in a zip (only SVG is compressed); WebP goes through an `encode` callback the caller supplies (the app uses `OffscreenCanvas`).
    - `src/slides/`: `build.ts` lays each page out as a slide (`SlideDeck`, positioned text frames, tables and drawings), written by `pptx.ts` (PresentationML) and `odp.ts` (OpenDocument presentation, reusing the ODT paragraphs).
-   - `src/export/print.ts`: print mode, one image per page, for every format.
+   - `src/export/print.ts`: print mode, one image per page, for DOCX, ODT, PPTX and ODP. Text, JSON and image exports ignore `mode`.
 
 Vertical placement uses exact line spacing. A line box of height L puts its baseline `descent` above its bottom, and each paragraph's space-before reproduces the PDF's baseline positions (`layout/vertical.ts`).
 
@@ -85,9 +85,11 @@ A run is `{ text }` plus only what differs from `defaults`: `font`, `size`, `bol
 - Comments and form fields come through as plain text and drawings. Endnotes stay as text.
 - Columns that continue onto the next page stay borderless tables, not Word columns.
 - ODT: a justified line now and then breaks one word differently from the DOCX in LibreOffice. Equations are formula objects that LibreOffice lays out itself, so they differ more from the PDF than Word's do.
-- Slides (PPTX, ODP): equations become transparent pictures of the PDF's own rendering (300 dpi), with their LaTeX as the picture's description; an inline one leaves a blank of its width in the text. They can't be edited as maths. A line holding a tall inline equation doesn't grow, so the picture can touch the line below.
-- PowerPoint can't embed fonts, so slides fall back to the Office font each PDF font resembles; text then wraps differently where that font is narrower or wider (TeX's Computer Modern, for one). ODP embeds the PDF's fonts. Fonts the PDF only names (not embedded) depend on what the reader has installed, in every format.
-- Markdown has no layout: a table without any rules comes out as separate lines, and page headers and footers stay in the text.
+- Slides (PPTX, ODP): equations (also in links, and in PPTX table cells; ODP keeps those as formula text) become transparent pictures of the PDF's own rendering (300 dpi), with their LaTeX as the picture's description; an inline one leaves a blank of its width in the text. They can't be edited as maths. A line holding a tall inline equation doesn't grow, so the picture can touch the line below.
+- PPTX embeds the PDF's fonts as Embedded OpenType (`ppt/fonts/*.fntdata`), the form PowerPoint saves; LibreOffice reads them from 25.8. This hasn't been tested in PowerPoint itself here. ODP embeds them as TrueType. Fonts the PDF only names (not embedded) depend on what the reader has installed, in every format.
+- LibreOffice chooses left and right pages by physical page, so an ODT whose numbering starts on an even page has its even and odd headers swapped to match; a reader that goes by page number would show them the other way round.
+- Bullets the PDF draws as shapes become font bullets at the text's size, which can look smaller than the original.
+- Markdown and plain text have no layout: borderless tables of running text (columns, including columns cut by a page break) are read cell by cell as paragraphs, a paragraph cut by a column end is joined back up, and page headers and footers are left out.
 
 ## Development
 
@@ -107,6 +109,8 @@ node scripts/debug-mathlines.ts file.pdf page y0 y1 # lines before/after the mat
 node scripts/debug-glyphs.ts file.pdf page         # TeX font glyphs and the codes mupdf reports
 node scripts/debug-fonts.ts file.pdf [outDir]      # fonts to embed; with outDir, the .ttf files and a sample image
 node scripts/extract-pages.ts in.pdf out.pdf 3,5   # pull pages into a test file
+node scripts/regress.ts outDir [a.pdf ...]          # every test PDF to DOCX, ODT, PPTX and ODP, rendered and scored (pages, lines kept)
+node scripts/regress.ts --diff baseDir newDir      # what changed between two runs
 ```
 
-`compare.ts` needs LibreOffice. Set `SOFFICE` to its `soffice.exe` if it isn't at the default path. LibreOffice only approximates Word. To check what Word will accept, validate output with the Open XML SDK validator.
+`compare.ts` and `regress.ts` need LibreOffice. Set `SOFFICE` to its `soffice.exe` if it isn't at the default path. LibreOffice only approximates Word. To check what Word will accept, validate output with the Open XML SDK validator.

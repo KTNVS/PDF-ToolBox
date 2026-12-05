@@ -19,6 +19,8 @@ export interface SlideDeck {
 }
 
 export interface Slide {
+  /** The PDF page (0-based) the slide shows: internal links to that page jump to the slide. */
+  page?: number;
   /** Items in painting order: the first is at the back. */
   items: SlideItem[];
 }

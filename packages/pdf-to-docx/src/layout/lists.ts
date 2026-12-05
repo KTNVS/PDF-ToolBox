@@ -1,5 +1,5 @@
 import type { ListDef, ListLevelDef, Paragraph } from "../doc.ts";
-import type { ParagraphMeta } from "./paragraphs.ts";
+import type { ListMarker, ParagraphMeta } from "./paragraphs.ts";
 import { styleOf, SYMBOL_PUA } from "./runs.ts";
 
 type Format = ListLevelDef["format"];
@@ -11,7 +11,7 @@ interface ParsedMarker {
   value: number;
 }
 
-function romanValue(s: string): number | null {
+export function romanValue(s: string): number | null {
   const map: Record<string, number> = { i: 1, v: 5, x: 10, l: 50, c: 100, d: 500, m: 1000 };
   let total = 0;
   const t = s.toLowerCase();
@@ -66,15 +66,17 @@ export function assignLists(paragraphs: Paragraph[], meta: Map<Paragraph, Paragr
 }
 
 function convertGroup(group: Paragraph[], meta: Map<Paragraph, ParagraphMeta>, lists: ListDef[], fallbackFont: string): void {
-  // Levels by marker position.
-  const xs: number[] = [];
+  // Levels by marker position, or by text position for right-aligned numbers ("9." and "10.").
+  const levels: ListMarker[][] = [];
   for (const p of group) {
-    const x = meta.get(p)!.list!.markerX;
-    if (!xs.some((v) => Math.abs(v - x) < 4)) xs.push(x);
+    const m = meta.get(p)!.list!;
+    const same = levels.find((ms) => ms.some((o) => Math.abs(o.markerX - m.markerX) < 4 || Math.abs(o.textX - m.textX) < 1));
+    if (same) same.push(m);
+    else levels.push([m]);
   }
-  xs.sort((a, b) => a - b);
-  if (xs.length > 9) return;
-  const levelOf = (p: Paragraph) => xs.findIndex((v) => Math.abs(v - meta.get(p)!.list!.markerX) < 4);
+  levels.sort((a, b) => Math.min(...a.map((m) => m.markerX)) - Math.min(...b.map((m) => m.markerX)));
+  if (levels.length > 9) return;
+  const levelOf = (p: Paragraph) => levels.findIndex((ms) => ms.includes(meta.get(p)!.list!));
 
   let def: ListDef | null = null;
   const expected: (number | null)[] = Array(9).fill(null);
@@ -91,7 +93,10 @@ function convertGroup(group: Paragraph[], meta: Map<Paragraph, ParagraphMeta>, l
       const text = style.font === "Symbol" && SYMBOL_PUA[marker.text] ? SYMBOL_PUA[marker.text]! : marker.text;
       lvl = { format: "bullet", text, start: 1, indent: 0, hanging: 0, font: style.font, size: style.size, color: style.color, bold: style.bold };
     } else {
-      const parsed = parseEnum(marker.text, formats[level] === "lowerLetter" || formats[level] === "upperLetter");
+      // "i" after "h" is a letter; elsewhere i, v and x are roman numerals.
+      const asLetter = parseEnum(marker.text, true);
+      const letterNext = !!asLetter && formats[level]?.startsWith(`${asLetter.format}|`) && expected[level] === asLetter.value;
+      const parsed = letterNext ? asLetter : parseEnum(marker.text, false);
       if (!parsed) continue; // Not a simple enumerator: keep the literal marker.
       value = parsed.value;
       lvl = { format: parsed.format, text: parsed.pattern.replace("%1", `%${level + 1}`), start: value, indent: 0, hanging: 0, font: style.font, size: style.size, color: style.color, bold: style.bold };

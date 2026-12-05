@@ -1,14 +1,14 @@
 import type { Block, Drawing, Footnote, HeaderFooter, Inline, Paragraph, ParagraphStyleDef, Section, WordDocument } from "../doc.ts";
 import type { PdfSource } from "../extract/document.ts";
 import type { MuPdf } from "../extract/mupdfLoader.ts";
-import type { Fragment, GraphicItem, PageModel, PathItem, Rect } from "../model.ts";
+import type { Fragment, GraphicItem, OutlineEntry, PageModel, PathItem, Rect } from "../model.ts";
 import { applyDecorations, applyLinks, vectorBullets } from "./decorations.ts";
 import { buildFigures, mergeDotRuns, textBoxForRotated, type FigureContext, type PlacedDrawing } from "./figures.ts";
 import { layoutFlow, type FlowItem } from "./flow.ts";
-import { mapFont, Metrics } from "./fonts.ts";
+import { mapFont, Metrics, wordSize } from "./fonts.ts";
 import { area, intersect, median, overlapArea } from "./geom.ts";
 import { classify, dedupe } from "./graphics.ts";
-import { detectRepeated, insertPageFields, type RepeatedBand } from "./headerFooter.ts";
+import { detectRepeated, type RepeatedBand } from "./headerFooter.ts";
 import { buildLines, type Line } from "./lines.ts";
 import type { FlowContext, ParagraphMeta } from "./paragraphs.ts";
 import { buildMath, setCmIsMath, type MathRule } from "./math.ts";
@@ -182,6 +182,7 @@ export function analyseDocument(mupdf: MuPdf, src: PdfSource, indices: number[],
     lines: allLines[i]!.lines,
     height: p.height,
     shapes: p.graphics.filter((g) => g.kind === "path" && (g.fill || g.stroke)).map((g) => g.bbox),
+    index: indices[i]!,
   }));
   const header = detectRepeated(pageInfo, "top");
   const footer = detectRepeated(pageInfo, "bottom");
@@ -266,7 +267,7 @@ export function analyseDocument(mupdf: MuPdf, src: PdfSource, indices: number[],
 }
 
 export function layoutDocument(mupdf: MuPdf, src: PdfSource, indices: number[], options: LayoutOptions): WordDocument {
-  const { meta, pageCount, analyses, header, footer, bodySize, bodyFont, bodyColor, lineRatio, runCtx, flowCtx, paraMeta, anchorName } = analyseDocument(mupdf, src, indices, options);
+  const { meta, analyses, header, footer, bodySize, bodyFont, bodyColor, lineRatio, runCtx, flowCtx, paraMeta, anchorName } = analyseDocument(mupdf, src, indices, options);
   // Margins per page size, from the flow content of all pages of that size.
   const sizeKey = (p: PageModel) => `${Math.round(p.width)}x${Math.round(p.height)}`;
   const margins = new Map<string, Section["margins"]>();
@@ -277,8 +278,22 @@ export function layoutDocument(mupdf: MuPdf, src: PdfSource, indices: number[], 
     if (!g) groups.set(k, (g = []));
     g.push(a);
   }
-  const headerLines = header ? header.perPage[header.representative]! : [];
-  const footerLines = footer ? footer.perPage[footer.representative]! : [];
+  // Page numbers: Word's PAGE field counts on from the first page's shown number.
+  const pageOffset = header?.pageOffset ?? footer?.pageOffset ?? null;
+  const firstNumber = pageOffset !== null ? Math.max(0, indices[0]! + pageOffset) : 1;
+  // The pages whose band lines make the parts: the odd pages' and, in books, the even pages'.
+  const repsOf = (band: RepeatedBand | null): [number, number | null] | null => {
+    if (!band) return null;
+    if (!band.alternate) return [band.representative, null];
+    const [a, b] = band.alternate;
+    return (firstNumber + a) % 2 === 1 ? [a, b] : [b, a];
+  };
+  const headerReps = repsOf(header);
+  const footerReps = repsOf(footer);
+  const bandLines = (band: RepeatedBand | null, reps: [number, number | null] | null) =>
+    band && reps ? reps.flatMap((r) => (r === null ? [] : band.perPage[r]!)) : [];
+  const headerLines = bandLines(header, headerReps);
+  const footerLines = bandLines(footer, footerReps);
   for (const [k, group] of groups) {
     const W = group[0]!.page.width;
     const H = group[0]!.page.height;
@@ -330,23 +345,24 @@ export function layoutDocument(mupdf: MuPdf, src: PdfSource, indices: number[], 
 
   // Header/footer parts.
   const headersFooters: HeaderFooter[] = [];
-  const bandPart = (band: typeof header, kind: "header" | "footer"): string | null => {
-    if (!band) return null;
-    const rep = analyses[band.representative]!;
+  const bandPart = (band: RepeatedBand | null, page: number | null | undefined, kind: "header" | "footer", id: string): string | null => {
+    if (!band || page === null || page === undefined) return null;
+    const rep = analyses[page]!;
     const m = margins.get(sizeKey(rep.page))!;
     const c = { x0: m.left, x1: rep.page.width - m.right };
-    const lines = band.perPage[band.representative]!;
+    const lines = band.perPage[page]!;
     const start = kind === "header" ? m.header : Math.min(...lines.map((l) => boxTop(l, l.size * lineRatio)));
     const items: FlowItem[] = lines.map((line) => ({ kind: "line", line, bbox: line.bbox }));
-    const { blocks } = layoutFlow(items, c, start, flowCtx);
+    const { blocks } = layoutFlow(items, c, start, { ...flowCtx, run: { ...flowCtx.run, fields: band.fields } });
     if (blocks[0]?.type === "p") blocks[0].spaceBefore = 0;
-    insertPageFields(blocks, indices[band.representative]! + 1, pageCount);
-    const id = kind;
     headersFooters.push({ id, kind, blocks });
     return id;
   };
-  const headerId = bandPart(header, "header");
-  const footerId = bandPart(footer, "footer");
+  const headerId = bandPart(header, headerReps?.[0], "header", "header");
+  const footerId = bandPart(footer, footerReps?.[0], "footer", "footer");
+  const evenHeaderId = bandPart(header, headerReps?.[1], "header", "header_even");
+  const evenFooterId = bandPart(footer, footerReps?.[1], "footer", "footer_even");
+  const evenOdd = evenHeaderId !== null || evenFooterId !== null;
   const emptyPart = (kind: "header" | "footer") => {
     const id = `${kind}_empty`;
     if (!headersFooters.some((h) => h.id === id)) {
@@ -431,13 +447,15 @@ export function layoutDocument(mupdf: MuPdf, src: PdfSource, indices: number[], 
     const prev = outPages[outPages.length - 1];
     const target = [...outPages].reverse().find((o) => o.blocks.length > 0);
     const emptyBefore = blocks.length === 0;
+    let joined = false;
     if (prev && target && prev.size === out.size) {
       // A table continuing with the same columns joins even across a short gap at the page foot
       // (rows that don't fit move to the next page whole).
       const tableGap = prev.limit - prev.end < 8 * bodyLine;
       const before = blocks.length;
       if (!ended(prev) || tableGap) joinAcrossPages(target.blocks, blocks, c, paraMeta, !ended(prev));
-      out.breakBefore = ended(prev) && blocks.length === before;
+      joined = blocks.length !== before;
+      out.breakBefore = ended(prev) && !joined;
     }
 
     // Paragraphs drawings can hang from: the main flow and newspaper columns (not table cells).
@@ -463,7 +481,7 @@ export function layoutDocument(mupdf: MuPdf, src: PdfSource, indices: number[], 
       }
       return [fallback, null];
     };
-    const place = (d: PlacedDrawing, behind: boolean) => {
+    const place = (d: PlacedDrawing, behind: boolean): boolean => {
       const [p, top] = holder(d.origin[1]);
       const drawing: Drawing = d.drawing;
       drawing.placement =
@@ -471,13 +489,33 @@ export function layoutDocument(mupdf: MuPdf, src: PdfSource, indices: number[], 
           ? { kind: "anchor", x: d.origin[0], y: d.origin[1], yFrom: "page", behindText: behind, z: zBase + d.z, wrap: "none" }
           : { kind: "anchor", x: d.origin[0], y: d.origin[1] - top, yFrom: "paragraph", behindText: behind, z: zBase + d.z, wrap: "none" };
       p.inlines.unshift({ type: "drawing", drawing });
+      return top === null;
     };
     // Text in the flow and in tables: drawings over it go behind.
     const flowRects = [...a.lines.map((l) => l.bbox), ...a.tables.flatMap((t) => t.cells.flatMap((cl) => cl.lines.map((l) => l.bbox)))];
     for (const b of a.backgrounds) place(b, true);
+    // A figure above all the page's text is placed on the page and the first paragraph's space
+    // before keeps it clear. On a page that continues the last one, the reader may drop that space
+    // or push the paragraph down with overflow, and the figure would cover text. There the space
+    // becomes an empty line that holds the figure, so they move together.
+    let topFigure = false;
     for (const d of anchored) {
       const overText = flowRects.some((r) => overlapArea(r, d.bbox) > area(r) * 0.3 && area(intersect(r, d.bbox)) > 0);
-      place(d, overText && area(d.bbox) > 0);
+      if (place(d, overText && area(d.bbox) > 0) && d.bbox[3] - d.bbox[1] > 3 * bodyLine) topFigure = true;
+    }
+    const first = blocks[0];
+    if (topFigure && prev && prev.size === out.size && !joined && !out.breakBefore && first?.type === "p" && first.spaceBefore > 0) {
+      const spacer = emptyParagraph();
+      spacer.line = { rule: "exact", value: first.spaceBefore };
+      first.spaceBefore = 0;
+      for (const i of first.inlines) {
+        if (i.type !== "drawing" || i.drawing.placement.kind !== "anchor") continue;
+        const pl = i.drawing.placement;
+        if (pl.yFrom === "page") i.drawing.placement = { ...pl, yFrom: "paragraph", y: pl.y - m.top };
+        spacer.inlines.push(i);
+      }
+      first.inlines = first.inlines.filter((i) => !spacer.inlines.includes(i));
+      blocks.unshift(spacer);
     }
     for (const f of a.rotated) {
       const tb = textBoxForRotated(f, { run: runCtx, raster: () => ({ png: new Uint8Array(), width: 0, height: 0 }), hashBytes, emptyParagraph });
@@ -501,6 +539,15 @@ export function layoutDocument(mupdf: MuPdf, src: PdfSource, indices: number[], 
     }
     outPages.push(out);
   });
+  // Source page of each paragraph, for matching the PDF's outline.
+  const pageOf = new Map<Paragraph, number>();
+  const visitPage = (blocks: Block[], page: number) => {
+    for (const b of blocks) {
+      if (b.type === "p") pageOf.set(b, page);
+      else for (const r of b.rows) for (const cell of r.cells) visitPage(cell.blocks, page);
+    }
+  };
+  for (const o of outPages) visitPage(o.blocks, indices[o.pi]!);
 
   // Footnotes: Word numbers them when the PDF did 1, 2, 3...; otherwise the marks are kept.
   const allNotes = analyses.flatMap((a) => a.notes);
@@ -520,7 +567,9 @@ export function layoutDocument(mupdf: MuPdf, src: PdfSource, indices: number[], 
       const paras = blocks.filter((b): b is Paragraph => b.type === "p");
       if (paras.length === 0) continue;
       paras[0]!.spaceBefore = 0;
-      const style = styleOf(n.markChars[0]!, n.lines[0]!.baseline, bodyFont);
+      // Writers make the mark superscript: it keeps the size of the note's text.
+      const mark = styleOf(n.markChars[0]!, n.lines[0]!.baseline, bodyFont);
+      const style = { ...mark, size: Math.max(mark.size, wordSize(n.lines[0]!.size)) };
       paras[0]!.inlines.unshift({ type: "footnoteMark", mark: ref.mark, style }, { type: "text", text: " ", style: { ...style, position: 0 } });
       footnotes.push({ id: ref.id, blocks: paras });
     }
@@ -541,6 +590,8 @@ export function layoutDocument(mupdf: MuPdf, src: PdfSource, indices: number[], 
     breakType,
     headerId: o.hdr,
     footerId: o.ftr,
+    // With even-page parts anywhere, every section names its own (Word would inherit them).
+    ...(evenOdd ? { evenHeaderId: o.hdr === headerId ? (evenHeaderId ?? headerId) : o.hdr, evenFooterId: o.ftr === footerId ? (evenFooterId ?? footerId) : o.ftr } : {}),
   });
   let firstRefs: { hdr: string | null; ftr: string | null } | null = null;
   if (outPages.length > 1) {
@@ -618,6 +669,7 @@ export function layoutDocument(mupdf: MuPdf, src: PdfSource, indices: number[], 
       sg.section.breakType = "nextPage";
     }
   }
+  if (pageOffset !== null && firstNumber !== 1 && filled[0]) filled[0].section.pageNumberStart = firstNumber;
   const body: Block[] = [];
   let finalSection: Section | null = null;
   filled.forEach((sg, k) => {
@@ -635,11 +687,24 @@ export function layoutDocument(mupdf: MuPdf, src: PdfSource, indices: number[], 
     body.push(...sg.blocks);
   });
 
-  const styles = assignHeadings(
-    body.filter((b): b is Paragraph => b.type === "p"),
-    paraMeta,
-    bodySize,
-  );
+  // Headings may sit in a layout table's cell (a section number set apart from its title).
+  const nested: Paragraph[] = [];
+  const visitCells = (blocks: Block[]) => {
+    for (const b of blocks) {
+      if (b.type !== "table" || b.rows.some((r) => r.cells.some((cl) => cl.shading || Object.keys(cl.borders).length > 0))) continue;
+      for (const r of b.rows) for (const cl of r.cells) {
+        for (const x of cl.blocks) if (x.type === "p") nested.push(x);
+        visitCells(cl.blocks);
+      }
+    }
+  };
+  visitCells(body);
+  const inRange = new Set(indices);
+  const styles = assignHeadings(body.filter((b): b is Paragraph => b.type === "p"), paraMeta, bodySize, {
+    nested,
+    outline: meta.outline.filter((e) => inRange.has(e.page)),
+    pageOf,
+  });
 
   return {
     body,
@@ -662,25 +727,106 @@ export function layoutDocument(mupdf: MuPdf, src: PdfSource, indices: number[], 
   };
 }
 
+const plainText = (inlines: Inline[]): string =>
+  inlines.map((i) => (i.type === "text" ? i.text : i.type === "tab" ? " " : i.type === "link" ? plainText(i.children) : i.type === "field" ? i.placeholder : "")).join("");
+/** Text compared with outline titles: letters and digits only, without a leading section number. */
+const titleKey = (s: string) =>
+  s
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/^\s*(?:\d{1,3}(?:\.\d{1,3})*\.?|[a-z](?:\.\d{1,3})+\.?|[a-z]\.|[ivx]{1,5}\.)\s+(?=\S)/u, "")
+    .replace(/[^\p{L}\p{N}]+/gu, "");
+
+export interface HeadingOptions {
+  /** Paragraphs in layout tables' cells: headings only by size or by the outline. */
+  nested?: Paragraph[];
+  /** The PDF's bookmarks; when most of them are found, they decide the headings and their levels. */
+  outline?: OutlineEntry[];
+  /** Source page index of each paragraph (for the outline). */
+  pageOf?: Map<Paragraph, number>;
+}
+
 /**
- * Headings: short paragraphs at top level that are larger than the body text (a level per size,
- * largest first), or bold at body size (the level below). Sets their style id and returns the
+ * Headings: short paragraphs larger than the body text (a level per size, largest first), bold
+ * and a little larger, or bold at body size (the level below). With a usable outline, its entries
+ * give the headings and levels; other paragraphs become headings only when they look like an
+ * outline level, or are larger than all of them (a title). Sets the style ids and returns the
  * heading styles used.
  */
-export function assignHeadings(paragraphs: Paragraph[], paraMeta: Map<Paragraph, ParagraphMeta>, bodySize: number): ParagraphStyleDef[] {
+export function assignHeadings(paragraphs: Paragraph[], paraMeta: Map<Paragraph, ParagraphMeta>, bodySize: number, options: HeadingOptions = {}): ParagraphStyleDef[] {
+  const nested = new Set(options.nested ?? []);
+  const all = [...paragraphs, ...nested];
+  const textOf = new Map(all.map((p) => [p, plainText(p.inlines).trim()]));
+  const sizeKey = (m: ParagraphMeta) => Math.round(m.size * 2) / 2;
   const candidates: { p: Paragraph; m: ParagraphMeta; bySize: boolean }[] = [];
-  for (const p of paragraphs) {
+  for (const p of all) {
     const m = paraMeta.get(p);
     if (!m || m.list || m.lines > 3 || m.chars === 0 || m.chars > 160) continue;
-    if (m.size >= bodySize * 1.18) candidates.push({ p, m, bySize: true });
-    else if (m.bold && m.lines === 1 && m.chars <= 90 && Math.abs(m.size - bodySize) < 0.6) candidates.push({ p, m, bySize: false });
+    // A number alone, or a sentence set large (a notice, a line of foreign script), is no heading.
+    const text = textOf.get(p)!;
+    if (!/\p{L}/u.test(text)) continue;
+    if (/[.!?;]["”’)]?$/u.test(text) && text.split(/\s+/).length > 6) continue;
+    if (m.size >= bodySize * 1.18 || (m.bold && m.size >= bodySize * 1.1 && !nested.has(p))) candidates.push({ p, m, bySize: true });
+    else if (!nested.has(p) && m.bold && m.lines === 1 && m.chars <= 90 && Math.abs(m.size - bodySize) < 0.6) candidates.push({ p, m, bySize: false });
   }
-  const levels = [...new Set(candidates.filter((c) => c.bySize).map((c) => Math.round(c.m.size * 2) / 2))].sort((a, b) => b - a);
+  const levelOf = new Map<Paragraph, number>();
+
+  // The outline: each entry's paragraph is a short one with its title, on its page (or one either side).
+  const outline = options.outline ?? [];
+  const pageOf = options.pageOf;
+  const matched = new Map<Paragraph, number>();
+  if (outline.length > 0 && pageOf) {
+    const byKey = new Map<string, Paragraph[]>();
+    for (const p of all) {
+      const m = paraMeta.get(p);
+      if (!m || m.lines > 3 || m.chars > 200) continue;
+      const k = titleKey(textOf.get(p)!);
+      if (!k) continue;
+      let list = byKey.get(k);
+      if (!list) byKey.set(k, (list = []));
+      list.push(p);
+    }
+    for (const e of outline) {
+      const list = byKey.get(titleKey(e.title))?.filter((p) => !matched.has(p));
+      if (!list?.length) continue;
+      const score = (p: Paragraph) => {
+        const m = paraMeta.get(p)!;
+        return Math.abs(pageOf.get(p)! - e.page) * 10 - (m.bold ? 2 : 0) - m.size / bodySize;
+      };
+      const best = list.filter((p) => pageOf.has(p) && Math.abs(pageOf.get(p)! - e.page) <= 1).sort((a, b) => score(a) - score(b))[0];
+      if (best) matched.set(best, e.level);
+    }
+  }
+  if (matched.size > 0 && matched.size >= outline.length * 0.5) {
+    // What each outline level looks like: size and weight of its paragraphs.
+    const looks = new Map<string, number>();
+    let top = 0;
+    for (const [p, level] of matched) {
+      const m = paraMeta.get(p)!;
+      top = Math.max(top, m.size);
+      const k = `${sizeKey(m)}|${m.bold}`;
+      looks.set(k, Math.min(looks.get(k) ?? Infinity, level));
+    }
+    const larger = [...new Set(candidates.filter((c) => c.bySize && !matched.has(c.p) && c.m.size > top + 0.5).map((c) => sizeKey(c.m)))].sort((a, b) => b - a).slice(0, 2);
+    for (const [p, level] of matched) levelOf.set(p, larger.length + level);
+    for (const c of candidates) {
+      if (matched.has(c.p)) continue;
+      const rank = larger.indexOf(sizeKey(c.m));
+      const look = looks.get(`${sizeKey(c.m)}|${c.m.bold}`);
+      if (rank >= 0) levelOf.set(c.p, rank);
+      else if (look !== undefined) levelOf.set(c.p, larger.length + look);
+    }
+  } else {
+    const levels = [...new Set(candidates.filter((c) => c.bySize).map((c) => sizeKey(c.m)))].sort((a, b) => b - a);
+    for (const c of candidates) levelOf.set(c.p, Math.min(c.bySize ? levels.indexOf(sizeKey(c.m)) : levels.length, 5));
+  }
   const used = new Set<number>();
-  for (const c of candidates) {
-    const level = Math.min(c.bySize ? levels.indexOf(Math.round(c.m.size * 2) / 2) : levels.length, 5);
-    c.p.styleId = `Heading${level + 1}`;
-    c.p.outlineLevel = null;
+  for (const [p, l] of levelOf) {
+    const level = Math.min(l, 8);
+    p.styleId = `Heading${level + 1}`;
+    p.outlineLevel = null;
+    // Not left alone at the foot of a page.
+    if (!nested.has(p)) p.keepNext = true;
     used.add(level);
   }
   return [...used]

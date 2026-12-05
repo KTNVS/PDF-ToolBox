@@ -211,7 +211,7 @@ export function ExportCard({ pdf, onClose }: ExportCardProps) {
     setStatus(null);
     setIsWorking(true);
     const pages = selection.pages;
-    const progress = (done: number, total: number) => setStatus(done < total ? `${done + 1} / ${total}` : null);
+    const progress = (done: number, total: number) => setStatus(done < total ? `${Math.floor((100 * done) / total)}%` : null);
     try {
       let blob: Blob;
       let extension: string;
@@ -222,7 +222,7 @@ export function ExportCard({ pdf, onClose }: ExportCardProps) {
           pageCount: pdf.pageCount,
           pages,
           options: { optimise: options.optimise, removeMetadata: options.stripMetadata, flatten: print, dpi: options.dpi },
-          onProgress: (p) => progress(p.done, p.total),
+          onProgress: progress,
           signal: controller.signal,
         });
         extension = "pdf";
@@ -231,7 +231,7 @@ export function ExportCard({ pdf, onClose }: ExportCardProps) {
           file: pdf.file,
           pages,
           format: kind === "document" ? options.document : kind === "slides" ? options.slides : kind === "text" ? options.text : "images",
-          mode,
+          mode: print ? "print" : "editable",
           includeMetadata: !options.stripMetadata,
           dpi: options.dpi,
           imageFormat: kind === "images" ? options.image : undefined,

@@ -72,6 +72,8 @@ export type Inline =
       color: string;
       /** Where the equation is drawn on its PDF page (x0, y0, x1, y1), for writers that show it as an image. */
       box?: [number, number, number, number];
+      /** Slides: a picture of the equation at its place on the slide, for writers that show it instead of the text. */
+      picture?: PictureChild;
     };
 
 export interface TabStop {
@@ -178,6 +180,14 @@ export interface Section {
   /** Different header/footer on the section's first page (w:titlePg). */
   firstHeaderId?: string | null;
   firstFooterId?: string | null;
+  /**
+   * Header/footer of even-numbered pages (books). When any section has one, `headerId`/`footerId`
+   * are the odd pages' and every section with a header/footer sets these too.
+   */
+  evenHeaderId?: string | null;
+  evenFooterId?: string | null;
+  /** Page number of the section's first page, when numbering doesn't continue (or start at 1). */
+  pageNumberStart?: number;
 }
 
 export interface ImageAsset {

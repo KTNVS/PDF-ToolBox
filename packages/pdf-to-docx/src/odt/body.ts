@@ -6,6 +6,7 @@ import type {
   GroupDrawing,
   Inline,
   ListDef,
+  ListLevelDef,
   MathNode,
   Paragraph,
   PictureChild,
@@ -18,7 +19,7 @@ import type {
   TextBoxDrawing,
 } from "../doc.ts";
 import { esc } from "../docx/xml.ts";
-import { mathText } from "../slides/common.ts";
+import { mathText, plainStyle } from "../slides/common.ts";
 import { mathDocument, mathExtent, mathSettings } from "./math.ts";
 import { imageSize, type Dash, type OdtContext } from "./package.ts";
 import { color, pct, pt } from "./styles.ts";
@@ -27,6 +28,8 @@ import { color, pct, pt } from "./styles.ts";
 export interface BlockOptions {
   /** Start a new page with this master page. */
   master?: string | null;
+  /** The new page's number, when numbering doesn't continue. */
+  pageNumber?: number;
   breakBefore?: "column" | null;
 }
 
@@ -100,6 +103,26 @@ class TextState {
 
 const span = (style: string | null, inner: string) => (style && inner ? `<text:span text:style-name="${style}">${inner}</text:span>` : inner);
 
+/** A URI with unsafe characters percent-encoded once (already encoded ones are kept). */
+function safeUri(uri: string): string {
+  // encodeURI throws on lone surrogates.
+  const trimmed = uri.trim().replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "");
+  try {
+    return encodeURI(decodeURI(trimmed));
+  } catch {
+    return encodeURI(trimmed).replace(/%25([0-9A-Fa-f]{2})/g, "%$1");
+  }
+}
+
+/** Where a link goes: its URI, a bookmark, or in a presentation the slide holding the bookmarked page. */
+function linkHref(link: Extract<Inline, { type: "link" }>, ctx: OdtContext): string | null {
+  if (link.uri) return safeUri(link.uri);
+  if (!link.anchor) return null;
+  if (!ctx.slides) return `#${link.anchor}`;
+  const slide = ctx.slides.slideFor(link.anchor);
+  return slide ? `#${slide}` : null;
+}
+
 function inlinesXml(inlines: Inline[], ctx: OdtContext, st: TextState): string {
   let out = "";
   for (let i = 0; i < inlines.length; i++) out += inlineXml(inlines[i]!, ctx, st);
@@ -130,9 +153,12 @@ function inlineXml(inline: Inline, ctx: OdtContext, st: TextState): string {
       return span(textStyle(inline.style, ctx), el);
     }
     case "link": {
-      const inner = inlinesXml(inline.children, ctx, st);
-      const href = inline.uri ?? (inline.anchor ? `#${inline.anchor}` : null);
-      return href ? `<text:a xlink:type="simple" xlink:href="${esc(href)}">${inner}</text:a>` : inner;
+      const href = linkHref(inline, ctx);
+      if (!href) return inlinesXml(inline.children, ctx, st);
+      const a = (inner: string) => `<text:a xlink:type="simple" xlink:href="${esc(href)}">${inner}</text:a>`;
+      // Impress drops spans inside links, so there each run's span holds its own link.
+      if (ctx.slides) return inline.children.map((c) => (c.type === "text" ? (c.text ? span(textStyle(c.style, ctx), a(st.text(c.text))) : "") : inlineXml(c, ctx, st))).join("");
+      return a(inlinesXml(inline.children, ctx, st));
     }
     case "bookmark":
       return `<text:bookmark text:name="${esc(inline.name)}"/>`;
@@ -143,18 +169,24 @@ function inlineXml(inline: Inline, ctx: OdtContext, st: TextState): string {
       const note = ctx.notes?.get(inline.id);
       const style = textStyle({ ...inline.style, vertAlign: "superscript", position: 0 }, ctx);
       if (!note) return span(style, esc(inline.mark ?? String(inline.id)));
-      // The note's own mark is the citation; its text follows without the mark and the space.
+      // The note's own mark is the citation; its text follows without the mark. LibreOffice puts no
+      // gap after the number, so the text starts with a space.
       let blocks = note.blocks;
       const first = blocks[0];
       if (first) {
         let k = 0;
         while (first.inlines[k]?.type === "footnoteMark") k++;
-        const next = first.inlines[k];
-        if (k > 0 && next?.type === "text" && next.text === " ") k++;
-        blocks = [{ ...first, inlines: first.inlines.slice(k) }, ...blocks.slice(1)];
+        const rest = first.inlines.slice(k);
+        const next = rest[0];
+        if (k > 0 && !(next?.type === "text" && /^\s/.test(next.text))) {
+          const mark = first.inlines[k - 1] as Extract<Inline, { type: "footnoteMark" }>;
+          rest.unshift({ type: "text", text: " ", style: next?.type === "text" ? next.style : { ...mark.style, vertAlign: "baseline", position: 0 } });
+        }
+        blocks = [{ ...first, inlines: rest }, ...blocks.slice(1)];
       }
       const body = blocksXml(blocks, { ...ctx, notes: null }) || "<text:p/>";
       const label = inline.mark ? ` text:label="${esc(inline.mark)}"` : "";
+      // No superscript span: LibreOffice's footnote anchor style raises and shrinks the citation.
       return (
         `<text:note text:id="ftn${inline.id}" text:note-class="footnote">` +
         `<text:note-citation${label}>${esc(inline.mark ?? String(inline.id))}</text:note-citation>` +
@@ -165,8 +197,10 @@ function inlineXml(inline: Inline, ctx: OdtContext, st: TextState): string {
       // Written by the note's citation.
       return "";
     case "math":
+      // Shapes hold no formula objects: there the equation is text, at its own size.
+      if (ctx.inShape) return span(textStyle(plainStyle(ctx.d, { font: "Cambria Math", size: inline.size, color: inline.color }), ctx), st.text(mathText(inline.nodes)));
       st.afterSpace = false;
-      return ctx.inShape ? span(null, esc(mathText(inline.nodes))) : mathXml(inline.nodes, inline.display, inline.size, inline.color, ctx);
+      return mathXml(inline.nodes, inline.display, inline.size, inline.color, ctx);
   }
 }
 
@@ -233,7 +267,7 @@ function paragraphStyle(p: Paragraph, ctx: OdtContext, opts: BlockOptions, look:
   else pp += ` fo:line-height="${pct(Math.max(1, p.line.value * 100))}"`;
   if (p.keepNext) pp += ' fo:keep-with-next="always"';
   if (p.keepLines) pp += ' fo:keep-together="always"';
-  if (opts.master) pp += ' style:page-number="auto"';
+  if (opts.master) pp += ` style:page-number="${opts.pageNumber ?? "auto"}"`;
   else if (p.pageBreakBefore) pp += ' fo:break-before="page"';
   else if (opts.breakBefore) pp += ` fo:break-before="${opts.breakBefore}"`;
   if (look.breakAfter) pp += ` fo:break-after="${look.breakAfter}"`;
@@ -291,36 +325,74 @@ function listStyleXml(name: string, def: ListDef, ctx: OdtContext): string {
   let x = `<text:list-style style:name="${name}">`;
   def.levels.slice(0, 10).forEach((lvl, i) => {
     const ind = ctx.listIndents.get(`${def.numId}|${i}`) ?? { left: 18 * (i + 1), first: -18 };
-    // Presentations place the label by the paragraph's indents and a label width; text by alignment.
-    const props = ctx.inShape
-      ? `<style:list-level-properties text:min-label-width="${pt(Math.max(0, -ind.first))}"/>`
-      : '<style:list-level-properties text:list-level-position-and-space-mode="label-alignment">' +
-        `<style:list-level-label-alignment text:label-followed-by="listtab" text:list-tab-stop-position="${pt(ind.left)}" fo:text-indent="${pt(ind.first)}" fo:margin-left="${pt(ind.left)}"/>` +
-        "</style:list-level-properties>";
-    let tp = "";
-    if (lvl.font) tp += ` style:font-name="${esc(ctx.pkg.font(lvl.font))}"`;
-    // Impress reads a label's size relative to its text (and shrinks it when none is given).
-    if (ctx.inShape) tp += ' fo:font-size="100%"';
-    else if (lvl.size) tp += ` fo:font-size="${pt(lvl.size)}"`;
-    if (lvl.color) tp += ` fo:color="${color(lvl.color)}"`;
-    if (lvl.bold) tp += ' fo:font-weight="bold"';
-    const text = tp ? `<style:text-properties${tp}/>` : "";
-    if (lvl.format === "bullet") {
-      x += `<text:list-level-style-bullet text:level="${i + 1}" text:bullet-char="${esc([...lvl.text][0] ?? "•")}">${props}${text}</text:list-level-style-bullet>`;
-    } else {
-      // "%1.", "(%2)", "%1.%2.": prefix and suffix around the numbers, and how many levels show.
-      const tokens = [...lvl.text.matchAll(/%\d/g)];
-      const firstTok = tokens[0];
-      const lastTok = tokens[tokens.length - 1];
-      const prefix = firstTok ? lvl.text.slice(0, firstTok.index) : "";
-      const suffix = lastTok ? lvl.text.slice(lastTok.index! + 2) : lvl.text;
-      const display = Math.max(1, tokens.length);
-      x +=
-        `<text:list-level-style-number text:level="${i + 1}" style:num-prefix="${esc(prefix)}" style:num-suffix="${esc(suffix)}" style:num-format="${NUM_FORMAT[lvl.format] ?? "1"}" text:start-value="${Math.max(1, lvl.start)}"${display > 1 ? ` text:display-levels="${display}"` : ""}>` +
-        `${props}${text}</text:list-level-style-number>`;
-    }
+    const props =
+      '<style:list-level-properties text:list-level-position-and-space-mode="label-alignment">' +
+      `<style:list-level-label-alignment text:label-followed-by="listtab" text:list-tab-stop-position="${pt(ind.left)}" fo:text-indent="${pt(ind.first)}" fo:margin-left="${pt(ind.left)}"/>` +
+      "</style:list-level-properties>";
+    x += levelStyleXml(lvl, i + 1, props, lvl.size ? pt(lvl.size) : null, Math.max(1, lvl.start), ctx);
   });
   return x + "</text:list-style>";
+}
+
+/** One level of a list style: its label (bullet or number format) with the given position properties. */
+function levelStyleXml(lvl: ListLevelDef, level: number, props: string, size: string | null, start: number, ctx: OdtContext): string {
+  let tp = "";
+  if (lvl.font) tp += ` style:font-name="${esc(ctx.pkg.font(lvl.font))}"`;
+  if (size) tp += ` fo:font-size="${size}"`;
+  if (lvl.color) tp += ` fo:color="${color(lvl.color)}"`;
+  if (lvl.bold) tp += ' fo:font-weight="bold"';
+  const text = tp ? `<style:text-properties${tp}/>` : "";
+  if (lvl.format === "bullet") {
+    return `<text:list-level-style-bullet text:level="${level}" text:bullet-char="${esc([...lvl.text][0] ?? "•")}">${props}${text}</text:list-level-style-bullet>`;
+  }
+  // "%1.", "(%2)", "%1.%2.": prefix and suffix around the numbers, and how many levels show.
+  const tokens = [...lvl.text.matchAll(/%\d/g)];
+  const firstTok = tokens[0];
+  const lastTok = tokens[tokens.length - 1];
+  const prefix = firstTok ? lvl.text.slice(0, firstTok.index) : "";
+  const suffix = lastTok ? lvl.text.slice(lastTok.index! + 2) : lvl.text;
+  const display = Math.min(level, Math.max(1, tokens.length));
+  return (
+    `<text:list-level-style-number text:level="${level}" style:num-prefix="${esc(prefix)}" style:num-suffix="${esc(suffix)}" style:num-format="${NUM_FORMAT[lvl.format] ?? "1"}" text:start-value="${start}"${display > 1 ? ` text:display-levels="${display}"` : ""}>` +
+    `${props}${text}</text:list-level-style-number>`
+  );
+}
+
+/**
+ * A presentation's list paragraphs. Impress places labels well only in flat lists (as it writes
+ * them itself): each item is at level 1 of a list style of its own look, positioned by the
+ * paragraph's indents, and states its number, since Impress restarts lists in every text box.
+ */
+function slideListXml(paras: Paragraph[], ctx: OdtContext, first: BlockOptions): string {
+  let x = "";
+  let open: string | null = null;
+  paras.forEach((p, k) => {
+    const opts = k === 0 ? first : {};
+    const item = ctx.slides!.numbering.next(p);
+    if (!item) {
+      if (open) x += "</text:list>";
+      open = null;
+      x += paragraphXml(p, ctx, opts);
+      return;
+    }
+    const lvl = item.level;
+    // Impress reads a label's size relative to its text.
+    const run = p.inlines.find((i): i is Extract<Inline, { type: "text" }> => i.type === "text" && i.text.trim() !== "");
+    const size = lvl.size && run ? pct((lvl.size / Math.max(1, run.style.size)) * 100) : "100%";
+    const props = `<style:list-level-properties text:space-before="${pt(Math.max(0, p.indentLeft + p.firstLine))}" text:min-label-width="${pt(Math.max(0, -p.firstLine))}"/>`;
+    const level = levelStyleXml(lvl, 1, props, size, 1, ctx);
+    const style = ctx.styles.raw(`slide-list|${p.numbering!.numId}|${level}`, "L", (name) => `<text:list-style style:name="${name}">${level}</text:list-style>`);
+    if (style !== open) {
+      if (open) x += "</text:list>";
+      x += `<text:list text:style-name="${style}">`;
+      open = style;
+    }
+    const value = Math.max(1, item.value);
+    const start = lvl.format !== "bullet" && value !== 1 ? ` text:start-value="${value}"` : "";
+    x += `<text:list-item${start}>${paragraphXml({ ...p, indentLeft: 0, firstLine: 0 }, ctx, opts)}</text:list-item>`;
+  });
+  if (open) x += "</text:list>";
+  return x;
 }
 
 /** Consecutive paragraphs of one list, nested by level and continuing the list's numbering. */
@@ -328,6 +400,7 @@ function listXml(paras: Paragraph[], ctx: OdtContext, first: BlockOptions): stri
   const numId = paras[0]!.numbering!.numId;
   const def = ctx.lists.get(numId);
   if (!def) return paras.map((p, i) => paragraphXml(p, ctx, i === 0 ? first : {})).join("");
+  if (ctx.slides) return slideListXml(paras, ctx, first);
   const styleName = ctx.styles.raw(`list|${numId}`, "L", (name) => listStyleXml(name, def, ctx));
   const id = `list${numId}_${ctx.pkg.next(`list${numId}`)}`;
   const prev = ctx.pkg.listIds.get(numId);
@@ -381,7 +454,7 @@ export function tableXml(t: Table, ctx: OdtContext, opts: BlockOptions = {}): st
   const total = t.columns.reduce((a, b) => a + b, 0);
   const n = ctx.pkg.next("table");
   let tp = ` style:width="${pt(total)}" table:align="left" fo:margin-left="${pt(t.indent)}" fo:margin-top="${pt(t.spaceBefore)}" fo:margin-bottom="0pt"`;
-  if (opts.master) tp += ' style:page-number="auto"';
+  if (opts.master) tp += ` style:page-number="${opts.pageNumber ?? "auto"}"`;
   else if (opts.breakBefore) tp += ` fo:break-before="${opts.breakBefore}"`;
   const tableStyle = ctx.styles.style("table", "Tb", opts.master ? ` style:master-page-name="${opts.master}"` : "", `<style:table-properties${tp}/>`);
   let x = `<table:table table:name="Table${n}" table:style-name="${tableStyle}">`;
@@ -451,7 +524,7 @@ export function blocksXml(blocks: Block[], ctx: OdtContext, first: BlockOptions 
     const prev = blocks[i - 1];
     if (b.type === "p" && prev?.type === "p" && prev.inlines.some((x) => x.type === "break" && x.kind === "column")) b = { ...b, spaceBefore: 0 };
     const opts = i === 0 ? first : {};
-    if (b.type === "p" && b.numbering && (!ctx.inShape || ctx.allowLists)) {
+    if (b.type === "p" && b.numbering && (!ctx.inShape || ctx.slides)) {
       let j = i;
       while (j < blocks.length) {
         const x = blocks[j]!;
@@ -558,10 +631,22 @@ export function pictureXml(pic: PictureDrawing | PictureChild, ctx: OdtContext, 
   const href = ctx.pkg.picture(pic.image);
   const n = ctx.pkg.next("image");
   const style = ctx.styles.style("graphic", "fr", ' style:parent-style-name="Graphics"', `<style:graphic-properties${pictureProps(pic)}${anchor?.props ?? ""}/>`);
-  const pos = frame ? ` svg:x="${pt(frame.x)}" svg:y="${pt(frame.y)}"` : "";
+  const w = Math.max(0.05, pic.width);
+  const h = Math.max(0.05, pic.height);
+  const turn = ((pic.rotation % 360) + 360) % 360;
+  let attrs = anchor?.attrs ?? "";
+  let pos = frame ? ` svg:x="${pt(frame.x)}" svg:y="${pt(frame.y)}"` : "";
+  if (turn && frame) {
+    // A drawing object (in a group, on a slide): the transform turns it about its centre and places it.
+    attrs = attrs.replace(/ svg:[xy]="[^"]*"/g, "");
+    pos = ` draw:transform="${rotation(w, h, turn, frame.x + w / 2, frame.y + h / 2)}"`;
+  } else if (turn) {
+    // Writer turns a frame about its centre and keeps its svg:x and svg:y.
+    pos = ` draw:transform="rotate (${Math.round(((-turn * Math.PI) / 180) * 1e6) / 1e6})"`;
+  }
   const desc = pic.description ? `<svg:desc>${esc(pic.description)}</svg:desc>` : "";
   return (
-    `<draw:frame draw:style-name="${style}" draw:name="Image${n}"${anchor?.attrs ?? ""}${pos} svg:width="${pt(Math.max(0.05, pic.width))}" svg:height="${pt(Math.max(0.05, pic.height))}">` +
+    `<draw:frame draw:style-name="${style}" draw:name="Image${n}"${attrs}${pos} svg:width="${pt(w)}" svg:height="${pt(h)}">` +
     `<draw:image xlink:href="${href}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/>${desc}</draw:frame>`
   );
 }

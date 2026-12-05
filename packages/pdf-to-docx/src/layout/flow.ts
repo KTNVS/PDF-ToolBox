@@ -236,17 +236,18 @@ export interface PlacedParagraph {
  */
 export function placedParagraphs(lines: Line[], c: Container, ctx: FlowContext): PlacedParagraph[] {
   const out: PlacedParagraph[] = [];
-  const visit = (items: FlowItem[], cc: Container) => {
+  const visit = (items: FlowItem[], cc: Container, rowBaselines: number[]) => {
     const units: Unit[] = [];
     flatten(xyCut(items), units);
     for (const u of units) {
       if (u.kind === "cols") {
-        u.cols.forEach((col, i) => visit(nodeItems(col), { x0: u.bounds[i]![0] - 1, x1: u.bounds[i]![1] + SLACK }));
+        const shared = [...rowBaselines, ...sharedBaselines(u.cols)];
+        u.cols.forEach((col, i) => visit(nodeItems(col), { x0: u.bounds[i]![0] - 1, x1: u.bounds[i]![1] + SLACK }, shared));
         continue;
       }
       if (u.kind !== "lines") continue;
       const built: Paragraph[] = [];
-      for (const para of groupParagraphs(mergeRows(u.lines), cc, ctx.lineRatio)) {
+      for (const para of groupParagraphs(mergeRows(u.lines), cc, ctx.lineRatio, rowBaselines)) {
         // A cursor well above the paragraph, so its top and bottom are its own; its space before
         // (from that cursor) is then dropped.
         const b = buildParagraph(para, cc, Math.min(...para.map((l) => l.bbox[1])) - 100, ctx);
@@ -262,6 +263,7 @@ export function placedParagraphs(lines: Line[], c: Container, ctx: FlowContext):
   visit(
     lines.map((line) => ({ kind: "line" as const, line, bbox: line.bbox })),
     c,
+    ctx.rowBaselines ?? [],
   );
   return out;
 }
@@ -285,6 +287,16 @@ function compatible(a: [number, number][], b: [number, number][]): boolean {
     if (Math.min(ga[1], gb[1]) <= Math.max(ga[0], gb[0])) return false;
   }
   return true;
+}
+
+/** Baselines that line up across columns: they mark form and table rows. */
+function sharedBaselines(cols: Node[]): number[] {
+  const perCol = cols.map((col) => nodeItems(col).flatMap((it) => (it.kind === "line" ? [it.line.baseline] : [])));
+  const shared: number[] = [];
+  perCol.forEach((bls, i) => {
+    for (const bl of bls) if (perCol.some((o, j) => j !== i && o.some((v) => Math.abs(v - bl) < 1))) shared.push(bl);
+  });
+  return shared;
 }
 
 function emptyCell(): Cell {
@@ -312,13 +324,7 @@ function layoutTable(band: { cols: Node[]; bounds: [number, number][]; bbox: Rec
   for (const b of band) {
     let rowBottom = y;
     const cells: Cell[] = [];
-    // Baselines that line up across columns mark form/table rows.
-    const perCol = b.cols.map((col) => nodeItems(col).flatMap((it) => (it.kind === "line" ? [it.line.baseline] : [])));
-    const shared: number[] = [];
-    perCol.forEach((bls, i) => {
-      for (const bl of bls) if (perCol.some((o, j) => j !== i && o.some((v) => Math.abs(v - bl) < 1))) shared.push(bl);
-    });
-    const cellCtx: FlowContext = { ...ctx, rowBaselines: [...(ctx.rowBaselines ?? []), ...shared] };
+    const cellCtx: FlowContext = { ...ctx, rowBaselines: [...(ctx.rowBaselines ?? []), ...sharedBaselines(b.cols)] };
     b.cols.forEach((col, i) => {
       const cc: Container = { x0: xs[i]!, x1: xs[i + 1]! };
       const r = layoutFlow(nodeItems(col), cc, y, cellCtx);
@@ -340,6 +346,7 @@ export function ruledTable(t: TableRegion, c: Container, cursor: number, ctx: Fl
   const spaceBefore = Math.max(0, ys[0]! - cursor);
   let y = cursor + spaceBefore;
   const rows: Row[] = [];
+  const header = headerRows(t);
   // Word y of each grid row's top, to lay out merged cells from their first row.
   for (let r = 0; r < nR; r++) {
     const cells: Cell[] = [];
@@ -357,14 +364,40 @@ export function ruledTable(t: TableRegion, c: Container, cursor: number, ctx: Fl
         cell.blocks = content.blocks;
         cell.margins = content.margins;
         if (region.r1 - region.r0 === 1) rowBottom = Math.max(rowBottom, content.cursor);
+        // A header row stays with the first row under it.
+        if (r < header) for (const b of cell.blocks) if (b.type === "p") b.keepNext = true;
       }
       cells.push(cell);
     }
-    rows.push({ height: ys[r + 1]! - ys[r]!, heightRule: "atLeast", cells, header: false, cantSplit: true });
+    rows.push({ height: ys[r + 1]! - ys[r]!, heightRule: "atLeast", cells, header: r < header, cantSplit: true });
     y = rowBottom;
   }
   const columns = xs.slice(1).map((x, i) => x - xs[i]!);
   return { table: { type: "table", columns, indent: xs[0]! - c.x0, rows, spaceBefore }, cursor: y };
+}
+
+/** Rows at the top that head the table: bold, shaded or ruled off from the rows below. 0 when none do. */
+function headerRows(t: TableRegion): number {
+  const nR = t.ys.length - 1;
+  const h = Math.max(0, ...t.cells.filter((c) => c.r0 === 0).map((c) => c.r1));
+  if (h === 0 || h >= nR || t.cells.some((c) => c.r0 < h && c.r1 > h)) return 0;
+  const head = t.cells.filter((c) => c.r1 <= h);
+  const body = t.cells.filter((c) => c.r0 >= h);
+  const ink = (cs: CellRegion[]) => cs.flatMap((c) => c.lines.flatMap((l) => l.chars.filter((ch) => ch.c.trim())));
+  const headInk = ink(head);
+  const bodyInk = ink(body);
+  if (headInk.length === 0 || bodyInk.length === 0) return 0;
+  const bold = headInk.every((ch) => ch.font.bold) && !bodyInk.every((ch) => ch.font.bold);
+  const firstBody = body.filter((c) => c.r0 === h);
+  const shaded = head.every((c) => c.fill) && firstBody.some((c) => c.fill !== head[0]!.fill);
+  // A rule under the header where the rows below have none between them, or a heavier one.
+  const under = head.filter((c) => c.r1 === h).map((c) => c.bottom);
+  const inner = body.filter((c) => c.r0 > h).map((c) => c.top);
+  const ruled =
+    under.every((e) => e !== null) &&
+    inner.length > 0 &&
+    (inner.some((e) => e === null) || Math.min(...under.map((e) => e!.width)) > Math.max(...inner.map((e) => e!.width)) + 0.2);
+  return bold || shaded || ruled ? h : 0;
 }
 
 function cellContent(region: CellRegion, rowTop: number, ctx: FlowContext): { blocks: Block[]; cursor: number; margins: Cell["margins"] } {

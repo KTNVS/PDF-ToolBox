@@ -17,6 +17,8 @@ export interface RunOptions {
   fallbackFont: string;
   /** Internal link targets: page index to bookmark name. */
   pageAnchor: (page: number) => string | null;
+  /** Digits of the page number or page count in a running header or footer: they become fields. */
+  fields?: ReadonlyMap<StyledChar, "PAGE" | "NUMPAGES">;
 }
 
 const isPua = (c: string) => {
@@ -112,19 +114,32 @@ function spacingCorrection(chars: StyledChar[], next: StyledChar | null, opts: R
 
 /** Builds runs for a sequence of characters that flows without tabs. */
 export function charsToInlines(chars: StyledChar[], opts: RunOptions, next: StyledChar | null = null): Inline[] {
-  // Footnote marks become references; the rest is ordinary runs.
-  if (chars.some((c) => c.footnote || c.footnoteRest)) {
+  // Footnote marks become references and page numbers fields; the rest is ordinary runs.
+  const fields = opts.fields;
+  if (chars.some((c) => c.footnote || c.footnoteRest || fields?.has(c))) {
     const out: Inline[] = [];
     let run: StyledChar[] = [];
     const flush = (after: StyledChar | null) => {
-      if (run.length) out.push(...charsToInlines(run, opts, after));
+      if (run.length) out.push(...charsToInlines(run, { ...opts, fields: undefined }, after));
       run = [];
     };
-    for (const c of chars) {
-      if (c.footnoteRest) continue;
-      if (c.footnote) {
+    for (let k = 0; k < chars.length; k++) {
+      const c = chars[k]!;
+      const code = fields?.get(c);
+      if (code) {
+        let j = k + 1;
+        while (j < chars.length && fields!.get(chars[j]!) === code) j++;
         flush(c);
-        out.push({ type: "footnoteRef", id: c.footnote.id, mark: c.footnote.mark, style: { ...styleOf(c, opts.baseline, opts.fallbackFont), position: 0 } });
+        const placeholder = chars.slice(k, j).map((x) => x.c).join("");
+        out.push({ type: "field", code, placeholder, style: { ...styleOf(c, opts.baseline, opts.fallbackFont), charSpacing: 0 } });
+        k = j - 1;
+      } else if (c.footnoteRest) continue;
+      else if (c.footnote) {
+        flush(c);
+        // Writers make the mark superscript, which shrinks it: it keeps the size of the text it follows.
+        const size = markBaseSize(chars, k, opts.baseline) ?? c.size / 0.7;
+        const style = styleOf(c, opts.baseline, opts.fallbackFont);
+        out.push({ type: "footnoteRef", id: c.footnote.id, mark: c.footnote.mark, style: { ...style, size: Math.max(style.size, wordSize(size)), position: 0 } });
       } else run.push(c);
     }
     flush(next);
@@ -145,7 +160,7 @@ export function charsToInlines(chars: StyledChar[], opts: RunOptions, next: Styl
     const text = group.map((c) => (symbol && SYMBOL_PUA[c.c] ? SYMBOL_PUA[c.c] : c.c)).join("");
     const run: Inline = { type: "text", text, style };
     const prev = out[out.length - 1];
-    if (link && prev && prev.type === "link" && (prev.uri === link.uri || (!link.uri && prev.anchor === anchorFor(link, opts)))) {
+    if (link && prev && prev.type === "link" && (link.uri ? prev.uri === link.uri : !prev.uri && prev.anchor === anchorFor(link, opts))) {
       prev.children.push(run);
     } else if (link) {
       out.push({ type: "link", uri: link.uri, anchor: anchorFor(link, opts), children: [run] });
@@ -155,6 +170,14 @@ export function charsToInlines(chars: StyledChar[], opts: RunOptions, next: Styl
     i = j;
   }
   return out;
+}
+
+/** Size of the unraised text next to a raised mark at `k` (the word before it, else the one after). */
+function markBaseSize(chars: StyledChar[], k: number, baseline: number): number | null {
+  const onBase = (c: StyledChar | undefined) => !!c && !c.footnote && !c.footnoteRest && c.c.trim() !== "" && Math.abs(baseline - c.oy) <= Math.max(0.6, c.size * 0.1);
+  for (let i = k - 1; i >= 0; i--) if (onBase(chars[i])) return chars[i]!.size;
+  for (let i = k + 1; i < chars.length; i++) if (onBase(chars[i])) return chars[i]!.size;
+  return null;
 }
 
 function anchorFor(link: LinkItem, opts: RunOptions): string | null {

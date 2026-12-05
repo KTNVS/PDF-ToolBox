@@ -1,5 +1,6 @@
 import { strToU8, zipSync, type Zippable } from "fflate";
 import type { EmbeddedFontFile, Footnote, ImageAsset, ListDef } from "../doc.ts";
+import type { Numbering } from "../slides/common.ts";
 import type { StyleSet } from "./styles.ts";
 
 export interface Defaults {
@@ -126,8 +127,11 @@ export interface OdtContext {
   notes: Map<number, Footnote> | null;
   /** Text inside a drawing shape: no frames, tables or lists can go there. */
   inShape: boolean;
-  /** Lists are allowed in shapes all the same (presentation text boxes hold them). */
-  allowLists?: boolean;
+  /**
+   * Writing a presentation: its text boxes hold lists, numbered through the deck (Impress restarts
+   * them in every box), and links to a page go to its slide.
+   */
+  slides?: { numbering: Numbering; slideFor: (anchor: string) => string | null };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -147,7 +151,15 @@ export const ODF_NS =
 
 export const XML_DECL = '<?xml version="1.0" encoding="UTF-8"?>\n';
 
-const escAttr = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+const escAttr = (s: string) =>
+  s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g, "")
+    // Lone surrogates are not allowed in XML either.
+    .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "");
 
 /** The PDF's own font programs, by family, stored once each under Fonts/. */
 export function embedFonts(pkg: OdtPackage, fonts: EmbeddedFontFile[]): Map<string, string[]> {

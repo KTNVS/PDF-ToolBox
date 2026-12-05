@@ -16,8 +16,10 @@ export type TexKind =
   | "ams"
   | "frak"
   | "script"
-  /** TeX text fonts in OT1 encoding: CMR, CMBX, CMTI, CMSL, CMSS, CMTT. */
+  /** TeX text fonts in OT1 encoding: CMR, CMBX, CMTI, CMSL, CMSS. */
   | "tx"
+  /** TeX typewriter fonts (CMTT): OT1's typewriter variant, with ASCII where OT1 has other glyphs. */
+  | "tt"
   /** TeX text fonts in T1 encoding with proper glyph names (cm-super, Latin Modern): nothing to remap. */
   | "t1"
   /** OpenType math fonts with proper Unicode (Latin Modern Math, STIX Two Math, Cambria Math). */
@@ -32,7 +34,8 @@ const KINDS: [RegExp, TexKind][] = [
   [/^(eufm|eufb|yfrak)/i, "frak"],
   [/^(rsfs|rsfso|boondox|zapfc)/i, "script"],
   [/(latinmodernmath|stixtwomath|stixmath|xitsmath|texgyre.*math|cambriamath|asanamath|firamath|garamondmath|libertinusmath|newcmmath)/i, "umath"],
-  [/^(cmr|cmbx|cmti|cmsl|cmss|cmtt|cmcsc|cmb\d|cmdunh|cmfib|cmff|cmvtt|cmtcsc)/i, "tx"],
+  [/^(cmtt|cmsltt|cmitt|cmtcsc)/i, "tt"],
+  [/^(cmr|cmbx|cmti|cmsl|cmss|cmcsc|cmb\d|cmdunh|cmfib|cmff|cmvtt)/i, "tx"],
   [/^(cmu|lmroman|lmsans|lmmono|lmr\d|lmbx|lmti|sfrm|sfbx|sfti|sfsl|sfss|sftt|sfcc|ec[a-z]{2}\d)/i, "t1"],
 ];
 
@@ -78,6 +81,8 @@ const OML_PUNCT: Record<number, string> = {
 // OT1 (cmr10): control codes and the few ASCII slots that hold other glyphs.
 const OT1_LOW = "ΓΔΘΛΞΠΣΥΦΨΩ" + "ﬀﬁﬂﬃﬄ" + "ıȷ`´ˇ˘¯˚¸ßæœøÆŒØ";
 const OT1_ASCII: Record<number, string> = { 0x22: "”", 0x3c: "¡", 0x3e: "¿", 0x5c: "“", 0x7b: "–", 0x7c: "—", 0x7d: "˝", 0x7e: "˜", 0x7f: "¨" };
+// OT1 typewriter (cmtt): arrows, a straight quote and Spanish marks instead of the ligatures.
+const OT1_TT_LOW = "ΓΔΘΛΞΠΣΥΦΨΩ" + "↑↓'¡¿" + "ıȷ`´ˇ˘¯˚¸ßæœøÆŒØ";
 
 /** MSBM capitals are blackboard bold. */
 const BB: Record<string, string> = { C: "ℂ", H: "ℍ", N: "ℕ", P: "ℙ", Q: "ℚ", R: "ℝ", Z: "ℤ" };
@@ -103,6 +108,9 @@ export function remapTexChar(kind: TexKind, c: string): string {
     case "tx":
       if (cp < 0x20) return OT1_LOW[cp] ?? c;
       return OT1_ASCII[cp] ?? c;
+    case "tt":
+      if (cp < 0x20) return OT1_TT_LOW[cp] ?? c;
+      return cp === 0x7f ? "¨" : c;
     case "bb":
       return BB[c] ?? (cp >= 0x41 && cp <= 0x5a ? String.fromCodePoint(0x1d538 + cp - 0x41) : c);
     default:

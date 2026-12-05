@@ -35,6 +35,8 @@ function mergeParagraphs(p1: Paragraph, p2: Paragraph, c: Container, meta: Map<P
   if (!m1 || !m2 || m2.list || p1.styleId || p2.styleId || p1.section || p2.section) return false;
   if (p1.inlines.some((i) => i.type === "math" && i.display) || p2.inlines.some((i) => i.type === "math" && i.display)) return false;
   if (Math.abs(m1.size - m2.size) > 0.3) return false;
+  // A continuation starts at the top of the page; space kept above it is a figure's (its caption follows).
+  if (p2.spaceBefore > 3 * m2.size || p2.inlines.some((i) => i.type === "drawing")) return false;
   // The paragraph ran to the end of the page: its last line is a full line.
   const s = m1.size;
   if (m1.lastLine.bbox[2] < c.x1 - p1.indentRight - 2.5 * s) return false;

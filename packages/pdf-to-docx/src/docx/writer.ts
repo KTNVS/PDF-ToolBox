@@ -88,7 +88,7 @@ function numberingXml(lists: ListDef[]): string {
   return XML_HEADER + `<w:numbering xmlns:w="${NS.w}">${abstracts}${nums}</w:numbering>`;
 }
 
-function settingsXml(footnotes: boolean, embeddedFonts: boolean): string {
+function settingsXml(footnotes: boolean, embeddedFonts: boolean, evenAndOdd: boolean): string {
   return (
     XML_HEADER +
     `<w:settings xmlns:w="${NS.w}" xmlns:m="${NS.m}">` +
@@ -96,6 +96,7 @@ function settingsXml(footnotes: boolean, embeddedFonts: boolean): string {
     // Keep the embedded fonts when Word saves the document again.
     (embeddedFonts ? "<w:embedTrueTypeFonts/><w:saveSubsetFonts/>" : "") +
     '<w:defaultTabStop w:val="720"/>' +
+    (evenAndOdd ? "<w:evenAndOddHeaders/>" : "") +
     '<w:characterSpacingControl w:val="doNotCompress"/>' +
     (footnotes ? '<w:footnotePr><w:footnote w:id="-1"/><w:footnote w:id="0"/></w:footnotePr>' : "") +
     '<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/>' +
@@ -170,7 +171,9 @@ export function writeDocx(doc: WordDocument): Uint8Array {
   files["word/styles.xml"] = strToU8(stylesXml(doc.styles, d));
   overrides.push(["/word/styles.xml", CT.styles]);
   const fonts = fontParts(doc.fonts);
-  files["word/settings.xml"] = strToU8(settingsXml(doc.footnotes.length > 0, fonts !== null));
+  const sections = [...doc.body.flatMap((b) => (b.type === "p" && b.section ? [b.section] : [])), doc.finalSection];
+  const evenAndOdd = sections.some((s) => s.evenHeaderId || s.evenFooterId);
+  files["word/settings.xml"] = strToU8(settingsXml(doc.footnotes.length > 0, fonts !== null, evenAndOdd));
   if (fonts) {
     main.rel(REL.fontTable, "fontTable.xml");
     files["word/fontTable.xml"] = strToU8(fonts.table);

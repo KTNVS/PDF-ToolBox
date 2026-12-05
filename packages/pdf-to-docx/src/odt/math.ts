@@ -3,7 +3,7 @@ import { esc } from "../docx/xml.ts";
 
 /** Presentation MathML for equations, embedded in ODF as formula objects. */
 
-const OPERATOR = /[+\-−*/=<>≤≥≠≈≡∼≃≅∝±∓×÷·∘∙∗⋅,;:!|‖()[\]{}⟨⟩⌊⌋⌈⌉→←↔⇒⇐⇔↦∈∉∋⊂⊃⊆⊇∪∩∧∨¬∀∃∄∂∇∑∏∫∮′″…⋯⋮⋱]/u;
+const OPERATOR = /[+\-−*/=<>≤≥≠≈≡∼≃≅∝±∓×÷·∘∙∗⋅,;:!|‖()[\]{}⟨⟩⌊⌋⌈⌉→←↔⇒⇐⇔↦∈∉∋⊂⊃⊆⊇∪∩∖∧∨¬∀∃∄∂∇∑∏∫∮′″…⋯⋮⋱]/u;
 
 const VARIANT: Record<string, string> = {
   "double-struck": "double-struck",
@@ -11,14 +11,37 @@ const VARIANT: Record<string, string> = {
   script: "script",
 };
 
+/*
+ * LibreOffice reads the formula as StarMath, where an operator needs its operands and brackets must
+ * pair: "x =", "*E" or "(x" alone show a red error mark. Operators without an operand get an empty
+ * one, and brackets that don't pair (and "|", which never does) become text. A backslash, StarMath's
+ * escape, is set minus.
+ */
+const BINARY = /[+\-−*/=<>≤≥≠≈≡∼≃≅∝±∓×÷·∘∙∗⋅∈∉∋⊂⊃⊆⊇∪∩∖∧∨→←↔⇒⇐⇔↦]/u;
+/** Binary operators that may also stand before their operand. */
+const SIGN = /[+\-−±∓]/u;
+/** Operators that need an operand after them. */
+const PREFIX = /[¬∑∏∫∮]/u;
+const OPEN = "([{⟨⌊⌈";
+const CLOSE = ")]}⟩⌋⌉";
+
+/** A token of a row: "x" is an operand (or anything that needs none). */
+interface Token {
+  xml: string;
+  kind: "bin" | "sign" | "prefix" | "open" | "close" | "x";
+  ch: string;
+}
+
+const text = (c: string): Token => ({ xml: `<mtext>${esc(c)}</mtext>`, kind: "x", ch: c });
+
 /** Splits a run's text into MathML tokens: numbers, operators and identifiers. */
-function runTokens(n: Extract<MathNode, { k: "r" }>): string {
-  if (n.nor) return `<mtext>${esc(n.text)}</mtext>`;
+function runTokens(n: Extract<MathNode, { k: "r" }>): Token[] {
+  if (n.nor) return [text(n.text)];
   let variant = n.scr ? VARIANT[n.scr] ?? "" : "";
   if (!variant) variant = n.sty === "p" ? "normal" : n.sty === "b" ? "bold" : n.sty === "bi" ? "bold-italic" : "";
   const mv = (tag: string) => (variant && !(tag === "mi" && variant === "italic") ? ` mathvariant="${variant}"` : "");
-  let out = "";
-  const chars = [...n.text];
+  const out: Token[] = [];
+  const chars = [...n.text].map((c) => (c === "\\" ? "∖" : c));
   for (let i = 0; i < chars.length; ) {
     const c = chars[i]!;
     if (/\s/.test(c)) {
@@ -28,45 +51,84 @@ function runTokens(n: Extract<MathNode, { k: "r" }>): string {
     if (/[0-9]/.test(c)) {
       let j = i;
       while (j < chars.length && /[0-9.]/.test(chars[j]!)) j++;
-      out += `<mn${mv("mn")}>${esc(chars.slice(i, j).join(""))}</mn>`;
+      out.push({ xml: `<mn${mv("mn")}>${esc(chars.slice(i, j).join(""))}</mn>`, kind: "x", ch: "" });
       i = j;
     } else if (OPERATOR.test(c)) {
-      out += `<mo>${esc(c)}</mo>`;
+      const kind = OPEN.includes(c) ? "open" : CLOSE.includes(c) ? "close" : SIGN.test(c) ? "sign" : BINARY.test(c) ? "bin" : PREFIX.test(c) ? "prefix" : "x";
+      out.push(c === "|" ? text(c) : { xml: `<mo>${esc(c)}</mo>`, kind, ch: c });
       i++;
     } else if (n.sty === "p" && /\p{L}/u.test(c)) {
       // Upright words (function names) stay one identifier: "sin", "log".
       let j = i;
       while (j < chars.length && /\p{L}/u.test(chars[j]!)) j++;
-      out += `<mi${mv("mi")}>${esc(chars.slice(i, j).join(""))}</mi>`;
+      out.push({ xml: `<mi${mv("mi")}>${esc(chars.slice(i, j).join(""))}</mi>`, kind: "x", ch: "" });
       i = j;
     } else {
-      out += `<mi${mv("mi")}>${esc(c)}</mi>`;
+      out.push({ xml: `<mi${mv("mi")}>${esc(c)}</mi>`, kind: "x", ch: "" });
       i++;
     }
   }
   return out;
 }
 
+/** Nodes in a row, made valid for StarMath. */
+function seq(nodes: MathNode[] | null): string {
+  const toks: Token[] = [];
+  for (const n of nodes ?? []) {
+    if (n.k === "r") toks.push(...runTokens(n));
+    else toks.push({ xml: node(n), kind: "x", ch: "" });
+  }
+  // Pair brackets of the same type; the rest become text.
+  const open: number[] = [];
+  toks.forEach((t, i) => {
+    if (t.kind === "open") open.push(i);
+    else if (t.kind === "close") {
+      const want = OPEN[CLOSE.indexOf(t.ch)];
+      let k = open.length - 1;
+      while (k >= 0 && toks[open[k]!]!.ch !== want) k--;
+      if (k < 0) toks[i] = text(t.ch);
+      else for (const j of open.splice(k).slice(1)) toks[j] = text(toks[j]!.ch);
+    }
+  });
+  for (const j of open) toks[j] = text(toks[j]!.ch);
+  const isOp = (t: Token | undefined) => t?.kind === "bin" || t?.kind === "sign" || t?.kind === "prefix";
+  // A lone operator (a "*" footnote mark, the base of "≡₇") is a symbol.
+  if (toks.length === 1 && isOp(toks[0])) return text(toks[0]!.ch).xml;
+  let out = "";
+  toks.forEach((t, i) => {
+    const prev = toks[i - 1];
+    const next = toks[i + 1];
+    if (t.kind === "bin" && (!prev || prev.kind === "open" || isOp(prev))) out += "<mrow/>";
+    out += t.xml;
+    if (isOp(t) && (!next || next.kind === "close" || next.kind === "bin")) out += "<mrow/>";
+  });
+  return out;
+}
+
 /** Several nodes as one MathML argument. */
 function row(nodes: MathNode[] | null): string {
-  const inner = (nodes ?? []).map(node).join("");
-  return `<mrow>${inner}</mrow>`;
+  return `<mrow>${seq(nodes)}</mrow>`;
+}
+
+/** The base of a script. LibreOffice fails on a script on a lone radical: an empty operand avoids it. */
+function base(nodes: MathNode[] | null): string {
+  return nodes?.length === 1 && nodes[0]!.k === "rad" ? `<mrow><mrow/>${seq(nodes)}</mrow>` : row(nodes);
 }
 
 function node(n: MathNode): string {
   switch (n.k) {
     case "r":
-      return runTokens(n);
+      return seq([n]);
     case "f":
       return `<mfrac>${row(n.num)}${row(n.den)}</mfrac>`;
     case "rad":
       return n.deg && n.deg.length ? `<mroot>${row(n.e)}${row(n.deg)}</mroot>` : `<msqrt>${row(n.e)}</msqrt>`;
     case "sup":
-      return `<msup>${row(n.e)}${row(n.sup)}</msup>`;
+      return `<msup>${base(n.e)}${row(n.sup)}</msup>`;
     case "sub":
-      return `<msub>${row(n.e)}${row(n.sub)}</msub>`;
+      return `<msub>${base(n.e)}${row(n.sub)}</msub>`;
     case "subsup":
-      return `<msubsup>${row(n.e)}${row(n.sub)}${row(n.sup)}</msubsup>`;
+      return `<msubsup>${base(n.e)}${row(n.sub)}${row(n.sup)}</msubsup>`;
     case "acc":
       return `<mover accent="true">${row(n.e)}<mo>${esc(n.chr)}</mo></mover>`;
     case "nary": {
@@ -78,8 +140,10 @@ function node(n: MathNode): string {
       return `<mrow>${base}${row(n.e)}</mrow>`;
     }
     case "d": {
-      const fence = (c: string) => (c ? `<mo fence="true" stretchy="true">${esc(c)}</mo>` : "");
-      return `<mrow>${fence(n.beg)}${row(n.e)}${fence(n.end)}</mrow>`;
+      // The form is what lets "|" pair; a missing side is an empty fence.
+      if (!n.beg && !n.end) return row(n.e);
+      const fence = (c: string, form: string) => `<mo form="${form}" fence="true" stretchy="true">${esc(c)}</mo>`;
+      return `<mrow>${fence(n.beg, "prefix")}${row(n.e)}${fence(n.end, "postfix")}</mrow>`;
     }
     case "bar":
       return n.top ? `<mover accent="true">${row(n.e)}<mo>¯</mo></mover>` : `<munder accentunder="true">${row(n.e)}<mo>_</mo></munder>`;
@@ -88,7 +152,7 @@ function node(n: MathNode): string {
 
 /** A formula object's content.xml. */
 export function mathDocument(nodes: MathNode[], display: boolean, colorHex: string | null): string {
-  const body = nodes.map(node).join("");
+  const body = seq(nodes);
   const styled = colorHex ? `<mstyle mathcolor="#${colorHex.toLowerCase()}">${body}</mstyle>` : body;
   return (
     '<?xml version="1.0" encoding="UTF-8"?>\n' +

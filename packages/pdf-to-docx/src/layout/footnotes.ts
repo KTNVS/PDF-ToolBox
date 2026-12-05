@@ -101,7 +101,7 @@ export function detectFootnotes(lines: Line[], graphics: GraphicItem[], pageHeig
         const before = ink[i - 1];
         if (before && isRaised(before) && /[\p{L}\p{N}]/u.test(before.c)) continue;
         // Inside a TeX formula, or the exponent of a number or of a one-letter variable.
-        if (before && before.font.tex && before.font.tex !== "tx" && before.font.tex !== "t1") continue;
+        if (before && before.font.tex && before.font.tex !== "tx" && before.font.tex !== "tt" && before.font.tex !== "t1") continue;
         if (before && /\p{N}/u.test(before.c)) continue;
         if (before && /\p{L}/u.test(before.c) && !/\p{L}/u.test(ink[i - 2]?.c ?? "")) continue;
         return [li, i];

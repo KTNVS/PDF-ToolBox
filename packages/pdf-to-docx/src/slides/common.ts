@@ -102,10 +102,23 @@ export function mathText(nodes: MathNode[]): string {
   return out;
 }
 
-/** Flattens a paragraph's inlines into text runs, tabs and line breaks. */
+type MathInline = Extract<Inline, { type: "math" }>;
+
+/** The blank an equation shown as a picture leaves in its text: a no-break space as wide as the equation. */
+export function mathBlank(i: MathInline & { box: [number, number, number, number] }, base: RunStyle): Extract<Inline, { type: "text" }> {
+  // A space is about a quarter of the size.
+  return { type: "text", text: "\u00a0", style: { ...base, size: i.size, charSpacing: i.box[2] - i.box[0] - 0.25 * i.size, vertAlign: "baseline", position: 0 } };
+}
+
+/**
+ * Flattens a paragraph's inlines into text runs, tabs and line breaks. A link is an external URI,
+ * or "#" and the name of a slide in the deck.
+ */
 export function pieces(inlines: Inline[], d: TextDefaults, link: string | null = null): Piece[] {
   const out: Piece[] = [];
+  let last: RunStyle | null = null;
   for (const i of inlines) {
+    if (i.type === "text") last = i.style;
     switch (i.type) {
       case "text":
         // A raised or lowered blank shows nothing, but would move its whole line in a fixed-height line.
@@ -128,9 +141,11 @@ export function pieces(inlines: Inline[], d: TextDefaults, link: string | null =
       case "field":
         out.push({ kind: "text", text: i.placeholder, style: i.style, link });
         break;
-      case "link":
-        out.push(...pieces(i.children, d, i.uri && /^(https?|mailto|ftp):/i.test(i.uri) ? i.uri : link));
+      case "link": {
+        const target = i.uri ? (/^(https?|mailto|ftp):/i.test(i.uri) ? i.uri : null) : i.anchor ? `#${i.anchor}` : null;
+        out.push(...pieces(i.children, d, target ?? link));
         break;
+      }
       case "footnoteRef":
       case "footnoteMark": {
         const mark = i.mark ?? (i.type === "footnoteRef" ? String(i.id) : "");
@@ -138,6 +153,11 @@ export function pieces(inlines: Inline[], d: TextDefaults, link: string | null =
         break;
       }
       case "math": {
+        if (i.picture && i.box) {
+          const blank = mathBlank({ ...i, box: i.box }, last ?? plainStyle(d, { size: i.size, color: i.color }));
+          out.push({ kind: "text", text: blank.text, style: blank.style, link });
+          break;
+        }
         const text = mathText(i.nodes);
         if (text) out.push({ kind: "text", text, style: plainStyle(d, { font: "Cambria Math", size: i.size, color: i.color }), link });
         break;

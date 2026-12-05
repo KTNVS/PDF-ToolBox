@@ -126,7 +126,7 @@ function listIndents(doc: WordDocument): Map<string, { left: number; first: numb
 }
 
 function masterKey(s: Section): string {
-  return JSON.stringify([s.pageWidth, s.pageHeight, s.margins, s.headerId, s.footerId, s.firstHeaderId ?? null, s.firstFooterId ?? null]);
+  return JSON.stringify([s.pageWidth, s.pageHeight, s.margins, s.headerId, s.footerId, s.firstHeaderId ?? null, s.firstFooterId ?? null, s.evenHeaderId ?? null, s.evenFooterId ?? null]);
 }
 
 function pageLayoutXml(name: string, s: Section, hasHeader: boolean, hasFooter: boolean): string {
@@ -223,10 +223,11 @@ export function writeOdt(doc: WordDocument): Uint8Array {
     const mp = masterFor(run.section);
     const opts: BlockOptions = {};
     if (i === 0 || run.section.breakType === "nextPage" || mp !== prev) opts.master = mp.name;
+    if (opts.master && run.section.pageNumberStart !== undefined) opts.pageNumber = Math.max(1, Math.round(run.section.pageNumberStart));
     prev = mp;
     let inner = blocksXml(run.blocks, body, opts);
     if (!inner && opts.master) {
-      const style = contentStyles.style("paragraph", "P", ` style:parent-style-name="Standard" style:master-page-name="${opts.master}"`, '<style:paragraph-properties style:page-number="auto"/>');
+      const style = contentStyles.style("paragraph", "P", ` style:parent-style-name="Standard" style:master-page-name="${opts.master}"`, `<style:paragraph-properties style:page-number="${opts.pageNumber ?? "auto"}"/>`);
       inner = `<text:p text:style-name="${style}"/>`;
     }
     const cols = run.section.columns;
@@ -243,17 +244,26 @@ export function writeOdt(doc: WordDocument): Uint8Array {
     if (!part) return "";
     return `<style:${tag}>${blocksXml(part.blocks, inMaster) || "<text:p/>"}</style:${tag}>`;
   };
+  const flip = (sections(doc)[0]?.section.pageNumberStart ?? 1) % 2 === 0;
   let layouts = "";
   let masterXml = "";
   for (const mp of masters.values()) {
     const s = mp.section;
-    const hasHeader = Boolean((s.headerId && parts.has(s.headerId)) || (s.firstHeaderId && parts.has(s.firstHeaderId)));
-    const hasFooter = Boolean((s.footerId && parts.has(s.footerId)) || (s.firstFooterId && parts.has(s.firstFooterId)));
+    const has = (...ids: (string | null | undefined)[]) => ids.some((id) => id && parts.has(id));
+    const hasHeader = has(s.headerId, s.firstHeaderId, s.evenHeaderId);
+    const hasFooter = has(s.footerId, s.firstFooterId, s.evenFooterId);
     layouts += pageLayoutXml(mp.layout, s, hasHeader, hasFooter);
+    // Right and left pages: LibreOffice counts them by physical page, so when numbering starts on
+    // an even number its right pages are the even-numbered ones.
+    const sides = (odd: string | null, even: string | null | undefined) => (flip && even ? [even, odd] : [odd, even]);
+    const [header, headerLeft] = sides(s.headerId, s.evenHeaderId);
+    const [footer, footerLeft] = sides(s.footerId, s.evenFooterId);
     let inner = "";
-    if (hasHeader) inner += hf("header", s.headerId) || "<style:header><text:p/></style:header>";
+    if (hasHeader) inner += hf("header", header) || "<style:header><text:p/></style:header>";
+    if (headerLeft && headerLeft !== header) inner += hf("header-left", headerLeft) || "<style:header-left><text:p/></style:header-left>";
     if (s.firstHeaderId) inner += hf("header-first", s.firstHeaderId);
-    if (hasFooter) inner += hf("footer", s.footerId) || "<style:footer><text:p/></style:footer>";
+    if (hasFooter) inner += hf("footer", footer) || "<style:footer><text:p/></style:footer>";
+    if (footerLeft && footerLeft !== footer) inner += hf("footer-left", footerLeft) || "<style:footer-left><text:p/></style:footer-left>";
     if (s.firstFooterId) inner += hf("footer-first", s.firstFooterId);
     masterXml += `<style:master-page style:name="${mp.name}" style:page-layout-name="${mp.layout}">${inner}</style:master-page>`;
   }

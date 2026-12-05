@@ -5,6 +5,7 @@ import { charsToInlines, isRtlText, logicalOrder, styleOf, SYMBOL_PUA, type RunO
 import { addSpacing, fitLineBreaks } from "./fit.ts";
 import { isMathChar, mathFromChars } from "./math.ts";
 import { boxTop } from "./vertical.ts";
+import { romanValue } from "./lists.ts";
 
 export interface Container {
   x0: number;
@@ -135,10 +136,8 @@ function wrapEdge(lines: Line[]): { lower: number; upper: number } | null {
   return upper > lower + 0.5 && Number.isFinite(upper) ? { lower, upper } : null;
 }
 
-function detectMarker(line: Line): ListMarker | null {
-  const t = trimmed(line);
-  if (t.length < 2) return null;
-  // The marker is the first word, followed by a space or a visible gap.
+/** The first word of a line and where the text after it starts. */
+function leadWord(t: StyledChar[]): { word: string; end: number; next: number } {
   let i = 0;
   let word = "";
   while (i < t.length && t[i]!.c.trim() && word.length < 8) {
@@ -146,15 +145,71 @@ function detectMarker(line: Line): ListMarker | null {
     i++;
     if (isBulletChar(word) || isSymbolBullet(word)) break;
   }
-  const symbol = isSymbolBullet(word);
-  if (!symbol && !MARKER_RE.test(word)) return null;
-  // Skip spaces to the text.
   let j = i;
   while (j < t.length && !t[j]!.c.trim()) j++;
+  return { word, end: i, next: j };
+}
+
+/**
+ * Rows starting with an enumerator that a neighbouring row continues ("1." then "2.", "h." then
+ * "i."), with the text after both at one x. Their markers need no more than a word space.
+ */
+const sequenceItems = new WeakSet<Line>();
+
+const ENUM_RE = /^(\(?)(\d{1,3}|[a-zA-Z]|[ivxlcdm]{1,6}|[IVXLCDM]{1,6})([.)])$/;
+
+/** The values an enumerator can stand for, keyed by numbering scheme. */
+function enumValues(word: string): Map<string, number> | null {
+  const m = ENUM_RE.exec(word);
+  if (!m || (m[1] && m[3] !== ")")) return null;
+  const body = m[2]!;
+  const key = (scheme: string) => `${scheme}|${m[1]}|${m[3]}`;
+  const out = new Map<string, number>();
+  if (/^\d+$/.test(body)) out.set(key("decimal"), Number(body));
+  else {
+    const lower = body === body.toLowerCase();
+    if (body.length === 1) out.set(key(lower ? "lowerLetter" : "upperLetter"), body.toLowerCase().charCodeAt(0) - 96);
+    const roman = romanValue(body);
+    if (roman !== null) out.set(key(lower ? "lowerRoman" : "upperRoman"), roman);
+  }
+  return out.size ? out : null;
+}
+
+function markSequences(rows: Line[]): void {
+  const items: { index: number; values: Map<string, number>; textX: number; markerX: number }[] = [];
+  rows.forEach((row, index) => {
+    const t = trimmed(row);
+    const { word, end, next } = leadWord(t);
+    if (end === 0 || next >= t.length || (next === end && t[next]!.x0 - t[end - 1]!.x1 < 0.15 * t[0]!.size)) return;
+    const values = enumValues(word);
+    if (values) items.push({ index, values, textX: t[next]!.x0, markerX: t[0]!.x0 });
+  });
+  for (let a = 0; a < items.length; a++) {
+    const A = items[a]!;
+    for (const [scheme, value] of A.values) {
+      // The next item of the same scheme with its text at the same x must be the next number,
+      // and every line between them sits right of the markers (wrapped text, nested items).
+      const B = items.slice(a + 1).find((b) => b.values.has(scheme) && Math.abs(b.textX - A.textX) < 1.5);
+      if (!B || B.values.get(scheme) !== value + 1) continue;
+      if (rows.slice(A.index + 1, B.index).some((r) => left(r) < Math.max(A.markerX, B.markerX) + 1)) continue;
+      sequenceItems.add(rows[A.index]!);
+      sequenceItems.add(rows[B.index]!);
+    }
+  }
+}
+
+function detectMarker(line: Line): ListMarker | null {
+  const t = trimmed(line);
+  if (t.length < 2) return null;
+  // The marker is the first word, followed by a space or a visible gap.
+  const { word, end: i, next: j } = leadWord(t);
+  const symbol = isSymbolBullet(word);
+  if (!symbol && !MARKER_RE.test(word)) return null;
   if (j >= t.length) return null;
   const gap = t[j]!.x0 - t[i - 1]!.x1;
   const size = t[0]!.size;
   if (j === i && gap < size * 0.15) return null;
+  if (sequenceItems.has(line)) return { kind: "enum", text: word, markerX: t[0]!.x0, textX: t[j]!.x0, char: t[0]! };
   // Plain hyphens and letters need a clear gap to count as markers ("a) " vs "a word").
   if (/^[-o*+]$/.test(word) && gap < size * 0.4) return null;
   if (/^[a-zA-Z][.)]$/.test(word) && !/^[a-hA-H][.)]$|^[ivxIVX][.)]$/.test(word)) return null;
@@ -163,13 +218,19 @@ function detectMarker(line: Line): ListMarker | null {
   return { kind: bullet ? "bullet" : "enum", text: word, markerX: t[0]!.x0, textX: t[j]!.x0, char: t[0]! };
 }
 
+/** A line that is a single number or amount ("$1,229.46", "-$760.50", "12%"). */
+const AMOUNT_RE = /^[(+\-−–]?\s?[$€£¥₹]?\s?[+\-−–]?\d[\d,.'\u00a0\u202f]*%?\s?[$€£¥₹]?\)?$/u;
+const isAmount = (l: Line) => AMOUNT_RE.test(lineText(l).trim());
+
 const isBoldLine = (l: Line) => trimmed(l).every((c) => !c.c.trim() || c.font.bold);
 
 /** Splits a run of rows (one column, reading order) into paragraphs. */
 export function groupParagraphs(rows: Line[], container: Container, docRatio: number, rowBaselines: number[] = []): Line[][] {
+  markSequences(rows);
   const maxWidth = Math.max(0, ...rows.map((l) => right(l) - left(l)));
   // Running text in side-by-side columns also shares baselines; only short lines are form rows.
-  const isRow = (l: Line) => rowBaselines.some((b) => Math.abs(b - l.baseline) < 1) && right(l) - left(l) < maxWidth * 0.8;
+  const short = (l: Line) => right(l) - left(l) < Math.max(maxWidth * 0.8, (container.x1 - container.x0) * 0.5);
+  const isRow = (l: Line) => rowBaselines.some((b) => Math.abs(b - l.baseline) < 1) && short(l);
   const paras: Line[][] = [];
   let cur: Line[] = [];
   const pitches: number[] = [];
@@ -204,6 +265,7 @@ export function groupParagraphs(rows: Line[], container: Container, docRatio: nu
     const pitch = row.baseline - prev.baseline;
     let brk = false;
     if (detectMarker(row) || isDisplayMath(row, container) || isDisplayMath(prev, container)) brk = true;
+    else if (isAmount(prev) && isAmount(row)) brk = true;
     else if (isRow(prev) && isRow(row) && !(Math.abs(left(prev) - left(row)) < 1.5 && Math.abs(right(prev) - right(row)) < 1.5)) brk = true;
     else if (Math.abs(row.size - prev.size) > Math.max(0.6, 0.12 * prev.size)) brk = true;
     else if (pitch > Math.max(typicalPitch * 1.3, 1.45) * size || pitch < 0.5 * size) brk = true;

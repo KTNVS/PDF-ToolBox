@@ -198,7 +198,7 @@ export function extractGraphics(mupdf: MuPdf, page: Page, offset: Point, pageRec
     const scale = Math.sqrt(Math.abs(ctm[0]! * ctm[3]! - ctm[1]! * ctm[2]!));
     const dashes = stroke.getDashes();
     return {
-      color: colorHex(cs, color),
+      color: colorHex(cs, color, mupdf),
       alpha: alpha * alphaScale(),
       width: Math.max(0.1, stroke.getLineWidth() * scale),
       dashes: dashes && dashes.length > 0 ? dashes.map((v) => v * scale) : null,
@@ -246,7 +246,7 @@ export function extractGraphics(mupdf: MuPdf, page: Page, offset: Point, pageRec
     },
     fillPath(path, evenOdd, ctm, cs, color, alpha) {
       if (skipping()) return;
-      pushPath(walkPath(path, ctm), { color: colorHex(cs, color), alpha: alpha * alphaScale(), evenOdd }, null);
+      pushPath(walkPath(path, ctm), { color: colorHex(cs, color, mupdf), alpha: alpha * alphaScale(), evenOdd }, null);
     },
     strokePath(path, stroke, ctm, cs, color, alpha) {
       if (skipping()) return;
@@ -288,12 +288,12 @@ export function extractGraphics(mupdf: MuPdf, page: Page, offset: Point, pageRec
         const [x0, y0, x1, y1] = [b[0] - ox, b[1] - oy, b[2] - ox, b[3] - oy];
         pushPath(
           [{ op: "M", p: [x0, y0] }, { op: "L", p: [x1, y0] }, { op: "L", p: [x1, y1] }, { op: "L", p: [x0, y1] }, { op: "Z" }],
-          { color: colorHex(cs, color), alpha: alpha * alphaScale(), evenOdd: false },
+          { color: colorHex(cs, color, mupdf), alpha: alpha * alphaScale(), evenOdd: false },
           null,
         );
         return;
       }
-      pushImage(image, ctm, alpha * alphaScale(), colorHex(cs, color));
+      pushImage(image, ctm, alpha * alphaScale(), colorHex(cs, color, mupdf));
     },
     clipImageMask(image, ctm) {
       void image;

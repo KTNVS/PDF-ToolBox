@@ -1,5 +1,5 @@
 import { strToU8, zipSync, type Zippable } from "fflate";
-import type { Border, Cell, GroupDrawing, ListLevelDef, Paragraph, PictureChild, RunStyle, ShapeDrawing, ShapeStyle, Table, TextBoxDrawing } from "../doc.ts";
+import type { Border, Cell, EmbeddedFontFile, GroupDrawing, Inline, ListLevelDef, Paragraph, PictureChild, RunStyle, ShapeDrawing, ShapeStyle, Table, TextBoxDrawing } from "../doc.ts";
 import { esc } from "../docx/xml.ts";
 import { hasText, labelParts, MediaStore, Numbering, paraSize, pieces, plainStyle, singleLine, type Piece, type TextDefaults } from "./common.ts";
 import type { SlideDeck, SlideItem } from "./model.ts";
@@ -29,6 +29,7 @@ const REL = {
   tableStyles: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/tableStyles",
   image: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image",
   hyperlink: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink",
+  font: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/font",
 };
 const CT = {
   presentation: "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml",
@@ -47,6 +48,74 @@ const CT = {
 const MIN_SLIDE = 914400;
 const MAX_SLIDE = 51206400;
 const SYMBOL_FONTS = /^(Symbol|Wingdings( 2| 3)?|Webdings)$/;
+
+/**
+ * Wraps a TrueType font as Embedded OpenType (version 2.1, uncompressed, not XORed), the format
+ * PowerPoint keeps in ppt/fonts/*.fntdata. Header fields come from the font's OS/2 and head tables.
+ */
+function eotFont(f: EmbeddedFontFile): Uint8Array {
+  const ttf = f.data;
+  const tv = new DataView(ttf.buffer, ttf.byteOffset, ttf.byteLength);
+  const tables = new Map<string, number>();
+  const count = tv.getUint16(4);
+  for (let i = 0; i < count && 12 + i * 16 + 16 <= ttf.length; i++) {
+    const o = 12 + i * 16;
+    tables.set(String.fromCharCode(ttf[o]!, ttf[o + 1]!, ttf[o + 2]!, ttf[o + 3]!), tv.getUint32(o + 8));
+  }
+  const os2 = tables.get("OS/2");
+  const head = tables.get("head");
+  const style = f.bold && f.italic ? "Bold Italic" : f.bold ? "Bold" : f.italic ? "Italic" : "Regular";
+  // UTF-16LE names, as the font's own name table has them.
+  const names = [f.family, style, "Version 1.000", style === "Regular" ? f.family : `${f.family} ${style}`].map((s) => {
+    const b = new Uint8Array(s.length * 2);
+    for (let i = 0; i < s.length; i++) [b[i * 2], b[i * 2 + 1]] = [s.charCodeAt(i) & 0xff, s.charCodeAt(i) >> 8];
+    return b;
+  });
+  const size = 82 + names.reduce((a, n) => a + 4 + n.length, 0) + 2 + ttf.length;
+  const out = new Uint8Array(size);
+  const v = new DataView(out.buffer);
+  v.setUint32(0, size, true);
+  v.setUint32(4, ttf.length, true);
+  v.setUint32(8, 0x00020001, true);
+  v.setUint32(12, 0, true);
+  if (os2 !== undefined) {
+    out.set(ttf.subarray(os2 + 32, os2 + 42), 16);
+    v.setUint32(28, tv.getUint16(os2 + 4), true);
+    v.setUint16(32, tv.getUint16(os2 + 8), true);
+    for (let i = 0; i < 4; i++) v.setUint32(36 + i * 4, tv.getUint32(os2 + 42 + i * 4), true);
+    for (let i = 0; i < 2; i++) v.setUint32(52 + i * 4, tv.getUint32(os2 + 78 + i * 4), true);
+  } else v.setUint32(28, f.bold ? 700 : 400, true);
+  out[26] = 1;
+  out[27] = f.italic ? 1 : 0;
+  v.setUint16(34, 0x504c, true);
+  if (head !== undefined) v.setUint32(60, tv.getUint32(head + 8), true);
+  // Padding1 at 80, then each name with its size and the padding after it; the last padding is
+  // followed by an empty root string.
+  let p = 82;
+  for (const n of names) {
+    v.setUint16(p, n.length, true);
+    out.set(n, p + 2);
+    p += 4 + n.length;
+  }
+  out.set(ttf, p + 2);
+  return out;
+}
+
+/** The pitch and family byte of a font (DrawingML pitchFamily). */
+function pitchFamily(f: EmbeddedFontFile): number {
+  const generic = f.fallback?.generic === "roman" ? 0x10 : f.fallback?.generic === "modern" ? 0x30 : 0x20;
+  return generic | (f.fixedPitch ? 1 : 2);
+}
+
+/** Percent-encodes a link target so package readers accept it (already-encoded parts are kept). */
+function safeUri(uri: string): string {
+  const trimmed = uri.trim();
+  try {
+    return encodeURI(decodeURI(trimmed));
+  } catch {
+    return encodeURI(trimmed).replace(/%25([0-9A-Fa-f]{2})/g, "%$1");
+  }
+}
 
 /** Per-slide state: shape ids and relationships. */
 class SlideCtx {
@@ -76,14 +145,18 @@ class SlideCtx {
     return rid;
   }
 
-  hyperlink(uri: string): string {
-    let rid = this.links.get(uri);
+  /** The hlinkClick attributes for a link: an external URI, or "#" and an anchor. Null for a page the deck lacks. */
+  link(target: string): string | null {
+    const slide = target.startsWith("#") ? this.w.slideOf(target.slice(1)) : null;
+    if (target.startsWith("#") && slide === null) return null;
+    let rid = this.links.get(target);
     if (!rid) {
       rid = `rId${this.rels.length + 1}`;
-      this.rels.push({ id: rid, type: REL.hyperlink, target: uri, external: true });
-      this.links.set(uri, rid);
+      if (slide !== null) this.rels.push({ id: rid, type: REL.slide, target: `slide${slide + 1}.xml`, external: false });
+      else this.rels.push({ id: rid, type: REL.hyperlink, target: safeUri(target), external: true });
+      this.links.set(target, rid);
     }
-    return rid;
+    return `r:id="${rid}"` + (slide !== null ? ' action="ppaction://hlinksldjump"' : "");
   }
 
   relsXml(): string {
@@ -102,22 +175,39 @@ class Writer {
   /** Point to EMU, with the deck scaled into PowerPoint's size limits. */
   readonly k: number;
   readonly d: TextDefaults;
-  /** Fonts that only exist embedded in the PDF fall back to the Office font they resemble. */
-  private readonly families = new Map<string, string>();
+  /** The PDF's own fonts, embedded, by family: their styles in Word's four-style model. */
+  readonly embedded = new Map<string, EmbeddedFontFile[]>();
   readonly deck: SlideDeck;
+  /** The first slide made from each PDF page. */
+  private readonly pageSlides = new Map<number, number>();
 
   constructor(deck: SlideDeck) {
     this.deck = deck;
+    deck.slides.forEach((s, i) => {
+      if (s.page !== undefined && !this.pageSlides.has(s.page)) this.pageSlides.set(s.page, i);
+    });
     this.numbering = new Numbering(deck.lists);
     const big = Math.max(deck.width, deck.height) * 12700;
     const small = Math.min(deck.width, deck.height) * 12700;
     this.k = big > MAX_SLIDE ? MAX_SLIDE / big : small < MIN_SLIDE ? Math.min(MAX_SLIDE / big, MIN_SLIDE / small) : 1;
-    for (const f of deck.fonts) if (f.fallback) this.families.set(f.family, f.fallback.family);
-    this.d = { ...deck.defaults, font: this.family(deck.defaults.font) };
+    for (const f of deck.fonts) {
+      const list = this.embedded.get(f.family) ?? [];
+      if (!list.some((x) => x.bold === f.bold && x.italic === f.italic)) list.push(f);
+      this.embedded.set(f.family, list);
+    }
+    this.d = deck.defaults;
   }
 
-  family(name: string): string {
-    return this.families.get(name) ?? name;
+  /** The slide (0-based) an internal link's anchor jumps to: the layout names a page's anchor "page_" and its 1-based number. */
+  slideOf(anchor: string): number | null {
+    const m = /^page_(\d+)$/.exec(anchor);
+    return m ? (this.pageSlides.get(Number(m[1]) - 1) ?? null) : null;
+  }
+
+  /** A typeface attribute, with the font's kind for viewers that can't load the embedded font. */
+  typeface(name: string): string {
+    const f = this.embedded.get(name)?.[0];
+    return `typeface="${esc(name)}"` + (f ? ` pitchFamily="${pitchFamily(f)}" charset="0"` : "");
   }
 
   /** Points to EMU. */
@@ -194,12 +284,14 @@ function rPr(w: Writer, ctx: SlideCtx, s: RunStyle, link: string | null, tag = "
   if (Math.abs(s.position) >= 0.25 && s.size > 0) baseline = (s.position / s.size) * 100;
   if (baseline) attrs += ` baseline="${Math.round(Math.max(-100, Math.min(100, baseline)) * 1000)}"`;
   attrs += ' dirty="0"';
-  const family = esc(w.family(s.font));
+  const face = w.typeface(s.font);
   let x = `<a:solidFill>${colorXml(s.color)}</a:solidFill>`;
   if (s.shading) x += `<a:highlight>${colorXml(s.shading)}</a:highlight>`;
-  x += `<a:latin typeface="${family}"/><a:ea typeface="${family}"/><a:cs typeface="${family}"/>`;
-  if (SYMBOL_FONTS.test(s.font)) x += `<a:sym typeface="${family}"/>`;
-  if (link) x += `<a:hlinkClick r:id="${ctx.hyperlink(link)}"/>`;
+  x += `<a:latin ${face}/><a:ea ${face}/><a:cs ${face}/>`;
+  if (SYMBOL_FONTS.test(s.font)) x += `<a:sym ${face}/>`;
+  const click = link ? ctx.link(link) : null;
+  // Links keep their text colour (PowerPoint 2019 and later; older versions use the theme colour).
+  if (click) x += `<a:hlinkClick ${click}><a:extLst><a:ext uri="{A12FA001-AC4F-418D-AE19-62706E023703}"><ahyp:hlinkClr xmlns:ahyp="http://schemas.microsoft.com/office/drawing/2018/hyperlinkcolor" val="tx"/></a:ext></a:extLst></a:hlinkClick>`;
   return `<${tag}${attrs}>${x}</${tag}>`;
 }
 
@@ -218,10 +310,10 @@ function bulletXml(w: Writer, item: { level: ListLevelDef; value: number } | nul
   if (lvl.color) x += `<a:buClr>${colorXml(lvl.color)}</a:buClr>`;
   if (lvl.size) x += `<a:buSzPts val="${Math.round(Math.min(4000, Math.max(1, lvl.size * w.k)) * 100)}"/>`;
   if (lvl.format === "bullet") {
-    if (lvl.font) x += `<a:buFont typeface="${esc(w.family(lvl.font))}"/>`;
+    if (lvl.font) x += `<a:buFont ${w.typeface(lvl.font)}/>`;
     return x + `<a:buChar char="${esc(lvl.text || "•")}"/>`;
   }
-  if (lvl.font) x += `<a:buFont typeface="${esc(w.family(lvl.font))}"/>`;
+  if (lvl.font) x += `<a:buFont ${w.typeface(lvl.font)}/>`;
   const { prefix, suffix } = labelParts(lvl.text);
   const kind = prefix === "(" && suffix === ")" ? "ParenBoth" : suffix === ")" ? "ParenR" : suffix === "" && lvl.format === "decimal" ? "Plain" : "Period";
   const start = Math.max(1, Math.min(32767, item.value));
@@ -243,7 +335,10 @@ function paragraphXml(w: Writer, ctx: SlideCtx, p: Paragraph): string {
   attrs += ` algn="${p.bidi && p.align === "left" ? "r" : p.bidi && p.align === "right" ? "l" : ALIGN[p.align]}"`;
   if (p.bidi) attrs += ' rtl="1"';
   let pPr = "";
-  if (p.line.rule === "auto") pPr += `<a:lnSpc><a:spcPct val="${Math.round(Math.max(0.1, p.line.value) * 100000)}"/></a:lnSpc>`;
+  // Equations shown as pictures leave only a blank: its line is no taller than the text.
+  const pictured = !hasText(ps) && p.inlines.some((i) => i.type === "math" && i.picture);
+  if (pictured && p.line.rule === "auto") pPr += `<a:lnSpc><a:spcPts val="${Math.min(158400, Math.round(paraSize(p, ps, w.d) * w.k * 100))}"/></a:lnSpc>`;
+  else if (p.line.rule === "auto") pPr += `<a:lnSpc><a:spcPct val="${Math.round(Math.max(0.1, p.line.value) * 100000)}"/></a:lnSpc>`;
   else pPr += `<a:lnSpc><a:spcPts val="${Math.max(0, Math.min(158400, Math.round(p.line.value * w.k * 100)))}"/></a:lnSpc>`;
   if (p.spaceBefore > 0) pPr += `<a:spcBef><a:spcPts val="${Math.min(158400, Math.round(p.spaceBefore * w.k * 100))}"/></a:spcBef>`;
   if (p.spaceAfter > 0) pPr += `<a:spcAft><a:spcPts val="${Math.min(158400, Math.round(p.spaceAfter * w.k * 100))}"/></a:spcAft>`;
@@ -344,10 +439,12 @@ function borderLine(w: Writer, tag: string, b: Border | undefined): string {
   return `<a:${tag} w="${Math.min(20116800, Math.max(1, w.e(b.width)))}"${cmpd}><a:solidFill>${colorXml(b.color)}</a:solidFill><a:prstDash val="${dash}"/></a:${tag}>`;
 }
 
-function cellXml(w: Writer, ctx: SlideCtx, cell: Cell | null, merge: string): string {
+function cellXml(w: Writer, ctx: SlideCtx, cell: Cell | null, merge: string, height: number): string {
   const c: Cell = cell ?? { gridSpan: 1, vMerge: null, borders: {}, shading: null, vAlign: "top", margins: { top: 0, left: 0, bottom: 0, right: 0 }, blocks: [] };
   const paragraphs = c.blocks.flatMap((b): Paragraph[] => (b.type === "p" ? [b] : b.rows.flatMap((r) => r.cells.flatMap((x) => x.blocks.filter((y): y is Paragraph => y.type === "p")))));
-  const usable = paragraphs.filter((p) => hasText(pieces(p.inlines, w.d)) || p === paragraphs[0]);
+  // Blank paragraphs only matter where they hold text below them in place.
+  const shown = (p: Paragraph) => hasText(pieces(p.inlines, w.d)) || p.inlines.some((i) => i.type === "math");
+  const usable = paragraphs.filter((p, k) => k === 0 || shown(p) || paragraphs.slice(k + 1).some(shown));
   const m = c.margins;
   const anchor = c.vAlign === "center" ? "ctr" : c.vAlign === "bottom" ? "b" : "t";
   const tcPr =
@@ -358,7 +455,11 @@ function cellXml(w: Writer, ctx: SlideCtx, cell: Cell | null, merge: string): st
     borderLine(w, "lnB", c.borders.bottom) +
     (c.shading ? `<a:solidFill>${colorXml(c.shading)}</a:solidFill>` : "<a:noFill/>") +
     "</a:tcPr>";
-  return `<a:tc${merge}>${txBodyXml(w, ctx, usable, "<a:bodyPr/>", "a:txBody")}${tcPr}</a:tc>`;
+  // An empty cell's line fits its row: PowerPoint's default 18 pt line would make the row taller.
+  const line = Math.max(0, Math.min(158400, Math.round(Math.min(height, w.d.size * 1.2) * w.k * 100)));
+  const empty = `<a:p><a:pPr><a:lnSpc><a:spcPts val="${line}"/></a:lnSpc><a:buNone/></a:pPr>${rPr(w, ctx, plainStyle(w.d), null, "a:endParaRPr")}</a:p>`;
+  const body = usable.length > 0 ? txBodyXml(w, ctx, usable, "<a:bodyPr/>", "a:txBody") : `<a:txBody><a:bodyPr/><a:lstStyle/>${empty}</a:txBody>`;
+  return `<a:tc${merge}>${body}${tcPr}</a:tc>`;
 }
 
 function tableXml(w: Writer, ctx: SlideCtx, item: Extract<SlideItem, { kind: "table" }>): string {
@@ -389,8 +490,8 @@ function tableXml(w: Writer, ctx: SlideCtx, item: Extract<SlideItem, { kind: "ta
         while (ri + down < rows.length && grid[ri + down]![col]?.vMerge === "continue") down++;
         if (down > 1) merge += ` rowSpan="${down}"`;
       } else if (cell?.vMerge === "continue") merge += ' vMerge="1"';
-      x += cellXml(w, ctx, cell, merge);
-      for (let k = 1; k < span; k++) x += cellXml(w, ctx, null, cell?.vMerge === "continue" ? ' hMerge="1" vMerge="1"' : ' hMerge="1"');
+      x += cellXml(w, ctx, cell, merge, row.height);
+      for (let k = 1; k < span; k++) x += cellXml(w, ctx, null, cell?.vMerge === "continue" ? ' hMerge="1" vMerge="1"' : ' hMerge="1"', row.height);
       col += span;
     }
     body += `<a:tr h="${w.ext(row.height)}">${x}</a:tr>`;
@@ -404,8 +505,22 @@ function tableXml(w: Writer, ctx: SlideCtx, item: Extract<SlideItem, { kind: "ta
     '<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblPr/>' +
     `<a:tblGrid>${t.columns.map((c) => `<a:gridCol w="${w.ext(c)}"/>`).join("")}</a:tblGrid>` +
     body +
-    "</a:tbl></a:graphicData></a:graphic></p:graphicFrame>"
+    "</a:tbl></a:graphicData></a:graphic></p:graphicFrame>" +
+    cellPictures(t).map((pic) => pictureXml(w, ctx, pic)).join("")
   );
+}
+
+/** Pictures of the equations in a table's cells, which the cells leave blank. */
+function cellPictures(t: Table): PictureChild[] {
+  const out: PictureChild[] = [];
+  const walk = (list: Inline[]) => {
+    for (const i of list) {
+      if (i.type === "link") walk(i.children);
+      else if (i.type === "math" && i.picture && i.box) out.push(i.picture);
+    }
+  };
+  for (const r of t.rows) for (const c of r.cells) for (const b of c.blocks) if (b.type === "p") walk(b.inlines);
+  return out;
 }
 
 // --- Parts ---
@@ -505,16 +620,38 @@ export function writePptx(deck: SlideDeck): Uint8Array {
     overrides.push([`/ppt/slides/slide${i + 1}.xml`, CT.slide]);
   });
 
+  const n = slides.length;
+  // The PDF's fonts, so text keeps the look and line widths the layout fitted it to.
+  const fontRels: [string, string, string][] = [];
+  let fontList = "";
+  for (const [family, styles] of w.embedded) {
+    let refs = "";
+    for (const [tag, bold, italic] of [
+      ["p:regular", false, false],
+      ["p:bold", true, false],
+      ["p:italic", false, true],
+      ["p:boldItalic", true, true],
+    ] as const) {
+      const f = styles.find((s) => s.bold === bold && s.italic === italic);
+      if (!f) continue;
+      const id = `rId${n + 6 + fontRels.length}`;
+      const path = `fonts/font${fontRels.length + 1}.fntdata`;
+      fontRels.push([id, REL.font, path]);
+      files[`ppt/${path}`] = [eotFont(f), { level: 6 }];
+      refs += `<${tag} r:id="${id}"/>`;
+    }
+    fontList += `<p:embeddedFont><p:font typeface="${esc(family)}" pitchFamily="${pitchFamily(styles[0]!)}" charset="0"/>${refs}</p:embeddedFont>`;
+  }
   const cx = Math.max(MIN_SLIDE, Math.min(MAX_SLIDE, w.e(deck.width)));
   const cy = Math.max(MIN_SLIDE, Math.min(MAX_SLIDE, w.e(deck.height)));
   files["ppt/presentation.xml"] = strToU8(
-    `${HEADER}<p:presentation ${NSDECL} saveSubsetFonts="1">` +
+    `${HEADER}<p:presentation ${NSDECL} saveSubsetFonts="1"${fontList ? ' embedTrueTypeFonts="1"' : ""}>` +
       '<p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst>' +
       `<p:sldIdLst>${slides.map((_, i) => `<p:sldId id="${256 + i}" r:id="rId${i + 2}"/>`).join("")}</p:sldIdLst>` +
       `<p:sldSz cx="${cx}" cy="${cy}"/><p:notesSz cx="6858000" cy="9144000"/>` +
+      (fontList ? `<p:embeddedFontLst>${fontList}</p:embeddedFontLst>` : "") +
       "</p:presentation>",
   );
-  const n = slides.length;
   files["ppt/_rels/presentation.xml.rels"] = strToU8(
     relsXml([
       ["rId1", REL.slideMaster, "slideMasters/slideMaster1.xml"],
@@ -523,6 +660,7 @@ export function writePptx(deck: SlideDeck): Uint8Array {
       [`rId${n + 3}`, REL.viewProps, "viewProps.xml"],
       [`rId${n + 4}`, REL.theme, "theme/theme1.xml"],
       [`rId${n + 5}`, REL.tableStyles, "tableStyles.xml"],
+      ...fontRels,
     ]),
   );
   files["ppt/slideMasters/slideMaster1.xml"] = strToU8(masterXml());
@@ -568,6 +706,7 @@ export function writePptx(deck: SlideDeck): Uint8Array {
     '<Default Extension="xml" ContentType="application/xml"/>' +
     '<Default Extension="png" ContentType="image/png"/>' +
     '<Default Extension="jpeg" ContentType="image/jpeg"/>' +
+    (fontRels.length > 0 ? '<Default Extension="fntdata" ContentType="application/x-fontdata"/>' : "") +
     overrides.map(([part, type]) => `<Override PartName="${part}" ContentType="${type}"/>`).join("") +
     "</Types>";
   const ordered: Zippable = { "[Content_Types].xml": strToU8(types) };

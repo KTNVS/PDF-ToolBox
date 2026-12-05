@@ -1,5 +1,40 @@
-import type { Block, Cell, Paragraph, WordDocument } from "../doc.ts";
+import type { Block, Cell, Inline, Paragraph, Table, WordDocument } from "../doc.ts";
 import { inlineText, listLabel, mathText, Numbering } from "../slides/common.ts";
+
+const plain = (inlines: Inline[]): string => inlines.map((i) => (i.type === "text" ? i.text : i.type === "link" ? plain(i.children) : "")).join("");
+
+/** Paragraph `b` run on after `a`, which ended where its table cell did. */
+function joined(a: Paragraph, b: Paragraph): Paragraph {
+  const inlines = [...a.inlines];
+  const last = inlines[inlines.length - 1];
+  if (last?.type === "softHyphen") inlines.pop();
+  else if (last?.type === "text") inlines[inlines.length - 1] = { ...last, text: last.text.replace(/\s*$/, " ") };
+  return { ...a, inlines: [...inlines, ...b.inlines] };
+}
+
+/**
+ * A borderless table of running text (newspaper columns, cut into rows where they cross a page)
+ * in reading order: cell by cell, with a paragraph that runs on into the next cell joined back up.
+ * Null for any other table, which reads as a table.
+ */
+export function proseColumns(t: Table): Block[] | null {
+  const cells = t.rows.flatMap((r) => r.cells.filter((c) => c.vMerge !== "continue"));
+  if (t.rows.some((r) => r.cells.length < 2) || cells.some((c) => c.shading || Object.values(c.borders).some(Boolean))) return null;
+  const texts = cells.map((c) => c.blocks.map((b) => (b.type === "p" ? plain(b.inlines) : "")).join(" ").trim()).filter(Boolean);
+  if (texts.length === 0 || texts.reduce((n, s) => n + s.length, 0) / texts.length < 60) return null;
+  const out: Block[] = [];
+  let runsOn = false;
+  for (const c of cells) {
+    c.blocks.forEach((b, k) => {
+      const prev = out[out.length - 1];
+      if (k === 0 && runsOn && b.type === "p" && prev?.type === "p" && /^\p{Ll}/u.test(plain(b.inlines).trimStart())) out[out.length - 1] = joined(prev, b);
+      else out.push(b);
+    });
+    const last = c.blocks[c.blocks.length - 1];
+    if (last) runsOn = last.type === "p" && !/[.!?:;"”')\]]\s*$/.test(plain(last.inlines));
+  }
+  return out;
+}
 
 /**
  * Plain text in reading order: a blank line between paragraphs, list items on lines of their own
@@ -14,6 +49,11 @@ export function writeText(doc: WordDocument): string {
   const add = (blocks: Block[]) => {
     for (const b of blocks) {
       if (b.type === "table") {
+        const columns = b.asColumns ? b.rows.flatMap((r) => r.cells.flatMap((c) => c.blocks)) : proseColumns(b);
+        if (columns) {
+          add(columns);
+          continue;
+        }
         const rows = b.rows.map((r) => r.cells.map((c) => (c.vMerge === "continue" ? "" : cell(c))).join("\t").replace(/\t+$/, ""));
         const t = rows.filter((r) => r.trim()).join("\n");
         if (t) parts.push({ text: t, list: false });

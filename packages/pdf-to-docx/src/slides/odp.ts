@@ -1,10 +1,10 @@
-import type { Block, Cell, GroupDrawing, ListDef, Paragraph, Table } from "../doc.ts";
+import type { Border, Cell, GroupDrawing, ListDef, Paragraph, Table, TextBoxDrawing } from "../doc.ts";
 import { EXPORT_MIME } from "../mime.ts";
-import { blocksXml, borderValue, pictureXml, shapeXml, textBoxXml } from "../odt/body.ts";
+import { blocksXml, borderValue, pictureXml, shapeXml, textBoxXml, textProps } from "../odt/body.ts";
 import { dashesXml, embedFonts, fontDeclsXml, metaXml, ODF_NS, ODF_VERSION, OdtPackage, XML_DECL, zipOdf, type OdtContext } from "../odt/package.ts";
 import { color, pt, StyleSet } from "../odt/styles.ts";
-import { singleLine } from "./common.ts";
-import type { SlideDeck, SlideDrawing, SlideItem } from "./model.ts";
+import { Numbering, plainStyle, singleLine } from "./common.ts";
+import type { Slide, SlideDeck, SlideDrawing, SlideItem } from "./model.ts";
 
 /**
  * OpenDocument presentation writer: one draw:page per slide on a single blank master page.
@@ -17,51 +17,45 @@ function plain(paragraphs: Paragraph[]): Paragraph[] {
   return paragraphs.map((p) => ({ ...p, styleId: null, section: null }));
 }
 
-function plainBlocks(blocks: Block[]): Block[] {
-  return blocks.flatMap((b): Block[] => (b.type === "p" ? plain([b]) : b.rows.flatMap((r) => r.cells.flatMap((c) => plainBlocks(c.blocks)))));
-}
-
-/** Indents of each list level, from its first paragraph (as the ODT writer does). */
-function listIndents(deck: SlideDeck): Map<string, { left: number; first: number }> {
-  const out = new Map<string, { left: number; first: number }>();
-  const visit = (ps: Paragraph[]) => {
-    for (const p of ps) {
-      if (!p.numbering) continue;
-      const key = `${p.numbering.numId}|${p.numbering.level}`;
-      if (!out.has(key)) out.set(key, { left: p.indentLeft, first: p.firstLine });
-    }
-  };
-  for (const s of deck.slides) for (const it of s.items) if (it.kind === "text") visit(it.paragraphs);
-  return out;
-}
-
 const layer = ' draw:layer="layout"';
 
-function textFrameXml(item: Extract<SlideItem, { kind: "text" }>, ctx: OdtContext, d: SlideDeck["defaults"]): string {
-  const wrap = singleLine(item.paragraphs, item.height, d) ? "no-wrap" : "wrap";
+/** A text frame with no insets that never grows (Impress's own frame style has a border and padding). */
+function frameXml(ctx: OdtContext, box: { x: number; y: number; width: number; height: number }, paragraphs: Paragraph[], wrap: boolean, fill: string | null, border: Border | null): string {
+  const stroke = border ? ` draw:stroke="solid" svg:stroke-color="${color(border.color)}" svg:stroke-width="${pt(border.width)}"` : ' draw:stroke="none"';
   const style = ctx.styles.style(
     "graphic",
     "gr",
     "",
-    '<style:graphic-properties draw:stroke="none" draw:fill="none" fo:min-height="0pt" fo:padding-top="0pt" fo:padding-bottom="0pt" fo:padding-left="0pt" fo:padding-right="0pt"' +
-      ` draw:textarea-vertical-align="top" draw:auto-grow-height="false" draw:auto-grow-width="false" fo:wrap-option="${wrap}"/>`,
+    `<style:graphic-properties${stroke}${fill ? ` draw:fill="solid" draw:fill-color="${color(fill)}"` : ' draw:fill="none"'}` +
+      ' fo:min-height="0pt" fo:padding-top="0pt" fo:padding-bottom="0pt" fo:padding-left="0pt" fo:padding-right="0pt"' +
+      ` draw:textarea-vertical-align="top" draw:auto-grow-height="false" draw:auto-grow-width="false" fo:wrap-option="${wrap ? "wrap" : "no-wrap"}"/>`,
   );
-  const body = blocksXml(plain(item.paragraphs), ctx) || "<text:p/>";
+  const body = blocksXml(plain(paragraphs), ctx) || "<text:p/>";
   return (
-    `<draw:frame draw:style-name="${style}"${layer} svg:x="${pt(item.x)}" svg:y="${pt(item.y)}" svg:width="${pt(Math.max(1, item.width))}" svg:height="${pt(Math.max(1, item.height))}">` +
+    `<draw:frame draw:style-name="${style}"${layer} svg:x="${pt(box.x)}" svg:y="${pt(box.y)}" svg:width="${pt(Math.max(1, box.width))}" svg:height="${pt(Math.max(1, box.height))}">` +
     `<draw:text-box>${body}</draw:text-box></draw:frame>`
   );
 }
 
+function textFrameXml(item: Extract<SlideItem, { kind: "text" }>, ctx: OdtContext, d: SlideDeck["defaults"]): string {
+  return frameXml(ctx, item, item.paragraphs, !singleLine(item.paragraphs, item.height, d), null, null);
+}
+
+/** A text box: an upright one is a frame that doesn't wrap (as in PPTX), a turned one a rectangle. */
+function textBoxFrameXml(b: TextBoxDrawing, ctx: OdtContext): string {
+  const blocks = b.blocks.map((p) => ({ ...p, inlines: p.inlines.filter((i) => i.type !== "drawing") }));
+  if (b.rotation % 360 === 0 && b.vertical === "horz") return frameXml(ctx, b, blocks, false, b.fill, b.border);
+  return textBoxXml({ ...b, blocks: plain(blocks) }, ctx, { x: b.x, y: b.y }, { attrs: layer, props: "" }, true);
+}
+
 function drawingXml(d: SlideDrawing, ctx: OdtContext): string {
-  const at = { attrs: `${layer} svg:x="${pt(d.x)}" svg:y="${pt(d.y)}"`, props: "" };
   switch (d.kind) {
     case "shape":
       return shapeXml(d, ctx, { x: d.x, y: d.y }, { attrs: layer, props: "" });
     case "picture":
-      return pictureXml(d, ctx, null, at);
+      return pictureXml(d, ctx, { x: d.x, y: d.y }, { attrs: layer, props: "" });
     case "textbox":
-      return textBoxXml({ ...d, blocks: plain(d.blocks) }, ctx, { x: d.x, y: d.y }, at, false);
+      return textBoxFrameXml(d, ctx);
     case "group":
       return groupXml(d, ctx);
   }
@@ -93,7 +87,7 @@ function cellStyle(cell: Cell, ctx: OdtContext): string {
   );
 }
 
-function tableXml(item: Extract<SlideItem, { kind: "table" }>, ctx: OdtContext): string {
+function tableXml(item: Extract<SlideItem, { kind: "table" }>, ctx: OdtContext, d: SlideDeck["defaults"]): string {
   const t: Table = item.table;
   const rows = t.rows.filter((r) => r.cells.length > 0);
   const n = t.columns.length;
@@ -120,6 +114,12 @@ function tableXml(item: Extract<SlideItem, { kind: "table" }>, ctx: OdtContext):
     }
     return k;
   };
+  // Impress gives a cell without text (with or without a paragraph) its default 18 pt line, which
+  // can make the row taller: such a cell holds a no-break space at the text size that fits it.
+  const blank = (room: number) => {
+    const style = ctx.styles.style("text", "T", "", `<style:text-properties${textProps(plainStyle(d, { size: Math.min(d.size, Math.max(1, room / 1.2)) }), ctx)}/>`);
+    return `<text:p><text:span text:style-name="${style}">\u00a0</text:span></text:p>`;
+  };
   rows.forEach((row, ri) => {
     const rs = ctx.styles.style("table-row", "ro", "", `<style:table-row-properties style:row-height="${pt(Math.max(0.5, row.height))}"/>`);
     x += `<table:table-row table:style-name="${rs}">`;
@@ -138,10 +138,13 @@ function tableXml(item: Extract<SlideItem, { kind: "table" }>, ctx: OdtContext):
         const down = rowSpan(ri, starts[ri]![ci]!);
         if (down > 1) attrs += ` table:number-rows-spanned="${down}"`;
       }
-      x += `<table:table-cell${attrs}>${blocksXml(plainBlocks(cell.blocks), ctx) || "<text:p/>"}</table:table-cell>`;
+      // The deck has no nested tables: they are lifted out into tables of their own.
+      const body = blocksXml(plain(cell.blocks.filter((b): b is Paragraph => b.type === "p")), ctx);
+      const text = /<text:(s|tab|line-break)\b|>[^<]/.test(body);
+      x += `<table:table-cell${attrs}>${text ? body : blank(row.height - cell.margins.top - cell.margins.bottom)}</table:table-cell>`;
       x += "<table:covered-table-cell/>".repeat(span - 1);
     });
-    for (; used < n; used++) x += "<table:table-cell><text:p/></table:table-cell>";
+    for (; used < n; used++) x += `<table:table-cell>${blank(row.height)}</table:table-cell>`;
     x += "</table:table-row>";
   });
   x += "</table:table>";
@@ -156,6 +159,18 @@ export function writeOdp(deck: SlideDeck): Uint8Array {
   const d = deck.defaults;
   pkg.font(d.font);
   const styles = new StyleSet("");
+  const slides: Slide[] = deck.slides.length > 0 ? deck.slides : [{ items: [] }];
+  // Slides are named after their PDF page; Impress links to a slide by name, but not by the
+  // default names ("pageN" is read as one).
+  const names: string[] = [];
+  const byPage = new Map<number, string>();
+  slides.forEach((s, i) => {
+    const page = s.page ?? i;
+    let name = `Page ${page + 1}`;
+    for (let k = 2; names.includes(name); k++) name = `Page ${page + 1} (${k})`;
+    names.push(name);
+    if (!byPage.has(page)) byPage.set(page, name);
+  });
   const ctx: OdtContext = {
     pkg,
     styles,
@@ -163,22 +178,26 @@ export function writeOdp(deck: SlideDeck): Uint8Array {
     // own), so every run states its font, size and colour.
     d: { font: "", size: -1, color: "" },
     lists: new Map<number, ListDef>(deck.lists.map((l) => [l.numId, l])),
-    listIndents: listIndents(deck),
+    // Slide lists are placed by each paragraph's own indents.
+    listIndents: new Map(),
     notes: null,
     inShape: true,
-    allowLists: true,
+    slides: {
+      numbering: new Numbering(deck.lists),
+      // Page bookmarks are "page_N"; a link to a page that isn't exported is dropped.
+      slideFor: (anchor) => byPage.get(Number(/^page_(\d+)$/.exec(anchor)?.[1]) - 1) ?? null,
+    },
   };
 
-  const slides = deck.slides.length > 0 ? deck.slides : [{ items: [] }];
   let pages = "";
   slides.forEach((s, i) => {
     let inner = "";
     for (const it of s.items) {
       if (it.kind === "text") inner += textFrameXml(it, ctx, d);
-      else if (it.kind === "table") inner += tableXml(it, ctx);
+      else if (it.kind === "table") inner += tableXml(it, ctx, d);
       else inner += drawingXml(it.drawing, ctx);
     }
-    pages += `<draw:page draw:name="page${i + 1}" draw:style-name="dp1" draw:master-page-name="Default">${inner}</draw:page>`;
+    pages += `<draw:page draw:name="${names[i]}" draw:style-name="dp1" draw:master-page-name="Default">${inner}</draw:page>`;
   });
 
   const embedded = embedFonts(pkg, deck.fonts);

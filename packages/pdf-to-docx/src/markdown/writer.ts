@@ -1,4 +1,5 @@
 import type { Block, Cell, Drawing, ImageAsset, Inline, ListDef, Paragraph, RunStyle, Table, WordDocument } from "../doc.ts";
+import { proseColumns } from "../text/writer.ts";
 import { mathToLatex } from "./latex.ts";
 
 export interface MarkdownOutput {
@@ -371,6 +372,8 @@ class MarkdownWriter {
 
   table(t: Table): void {
     if (t.asColumns) return this.blocksOf(t.rows[0]?.cells ?? []);
+    const prose = proseColumns(t);
+    if (prose) return this.blocks(prose);
     const row0 = t.rows[0];
     // A numbered display equation: spacer | equation | (n).
     if (t.rows.length === 1 && row0 && row0.cells.length === 3) {

@@ -125,6 +125,71 @@ function textRowSplits(lines: Line[], y0: number, y1: number): number[] {
   return yGaps(inside.map((l) => l.bbox)).map(([a, b]) => (a + b) / 2);
 }
 
+/** Left and right of a line's ink, and the width of its first word. */
+function inkSpan(l: Line): { x0: number; x1: number; firstWord: number } {
+  const ink = l.chars.filter((c) => c.c.trim());
+  if (ink.length === 0) return { x0: l.bbox[0], x1: l.bbox[2], firstWord: 0 };
+  const start = l.chars.indexOf(ink[0]!);
+  let end = start;
+  while (end + 1 < l.chars.length && l.chars[end + 1]!.c.trim()) end++;
+  return { x0: ink[0]!.x0, x1: ink[ink.length - 1]!.x1, firstWord: l.chars[end]!.x1 - ink[0]!.x0 };
+}
+
+/**
+ * Rows of text between two rules of a grid ruled only around them ("F T F" under a header rule).
+ * A row starts where lines in two or more columns follow a break that wasn't a wrap.
+ */
+function textRows(lines: Line[], ys: number[], xs: number[]): number[] {
+  const nC = xs.length - 1;
+  const colOf = (l: Line) => {
+    const mx = (l.bbox[0] + l.bbox[2]) / 2;
+    return Math.max(0, xs.findIndex((x, i) => i < nC && mx >= x && mx <= xs[i + 1]!));
+  };
+  const pad = xs.slice(0, -1).map((x, c) => Math.max(0, Math.min(Infinity, ...lines.filter((l) => colOf(l) === c).map((l) => inkSpan(l).x0 - x))));
+  const out: number[] = [];
+  for (let i = 0; i + 1 < ys.length; i++) {
+    const splits = textRowSplits(lines, ys[i]!, ys[i + 1]!).filter((s) => s - ys[i]! > TOL + 1 && ys[i + 1]! - s > TOL + 1);
+    if (splits.length === 0) continue;
+    const edges = [ys[i]!, ...splits, ys[i + 1]!];
+    const bands = splits.concat(ys[i + 1]!).map((b, k) =>
+      lines.filter((l) => {
+        const my = (l.bbox[1] + l.bbox[3]) / 2;
+        return my > edges[k]! && my < b;
+      }),
+    );
+    const columns = (ls: Line[]) => new Set(ls.map(colOf)).size;
+    if (columns(bands[0]!) < 2) continue;
+    // Only clean rows: one baseline each, and no line running across a column rule.
+    const oneBaseline = (ls: Line[]) => Math.max(...ls.map((l) => l.baseline)) - Math.min(...ls.map((l) => l.baseline)) < 0.5 * Math.min(...ls.map((l) => l.size));
+    const crosses = (l: Line) => xs.slice(1, -1).some((x) => l.bbox[0] < x - 2 && l.bbox[2] > x + 2);
+    if (!bands.every(oneBaseline) || bands.some((ls) => ls.some(crosses))) continue;
+    let above = bands[0]!;
+    for (let k = 1; k < bands.length; k++) {
+      const below = bands[k]!;
+      // The next line's first word would have fitted on the one above it: a new row, not a wrap.
+      const forced = below.some((n) => {
+        const c = colOf(n);
+        const prev = above.filter((l) => colOf(l) === c).sort((a, b) => b.baseline - a.baseline)[0];
+        if (!prev) return false;
+        const a = inkSpan(prev);
+        return a.x1 - a.x0 + 0.3 * prev.size + inkSpan(n).firstWord < xs[c + 1]! - xs[c]! - 2 * pad[c]! - 1;
+      });
+      if (columns(below) >= 2 && forced) {
+        out.push(splits[k - 1]!);
+        above = below;
+      } else above = above.concat(below);
+    }
+  }
+  return out;
+}
+
+/** The part of a drawing that shows (plot curves are clipped to their axes). */
+function visibleBox(g: GraphicItem): Rect {
+  if (g.kind === "image") return g.visible;
+  if (g.kind === "path" && g.clip) return intersect(g.bbox, g.clip);
+  return g.bbox;
+}
+
 interface FillBand {
   x0: number;
   x1: number;
@@ -221,15 +286,19 @@ export function detectTables(rules: Rule[], boxes: Box[], lines: Line[], others:
     let inner = lines.filter((l) => !usedLines.has(l) && contains(bbox, l.bbox, 2));
     if (inner.length === 0) continue;
     // Charts and framed figures: rules around lots of other drawing are not tables.
-    const drawn = others.filter((g) => contains(bbox, g.bbox, 2));
-    const drawnArea = drawn.reduce((a, g) => a + area(g.bbox), 0);
+    const drawn = others.map(visibleBox).filter((r) => area(r) > 0 && contains(bbox, r, 2));
+    const drawnArea = drawn.reduce((a, r) => a + area(r), 0);
     if (drawn.length >= 3 && drawnArea > area(bbox) * 0.05) continue;
 
     let xs: number[];
     let ys: number[];
+    /** Row boundaries that come from text, not rules: cells are never merged across them. */
+    let soft: number[] = [];
     if (vPos.length >= 2) {
       xs = clusterValues([...vPos, x0, x1], TOL);
-      ys = clusterValues([...hPos, y0, y1, ...fillEdges], TOL);
+      const hard = clusterValues([...hPos, y0, y1, ...fillEdges], TOL);
+      soft = textRows(inner, hard, xs);
+      ys = clusterValues([...hard, ...soft], TOL);
     } else {
       // Horizontal rules only (booktabs style): columns come from text gutters.
       if (Math.abs(Math.min(...H.map((r) => r.from)) - Math.max(...H.map((r) => r.from))) > 6) continue;
@@ -276,7 +345,20 @@ export function detectTables(rules: Rule[], boxes: Box[], lines: Line[], others:
 
     const nR = ys.length - 1;
     const nC = xs.length - 1;
+    // Plots: tick marks on the axes and gridlines, with text in few of the cells they make.
+    const ticks = rs.filter((r) => !r.invisible && r.to - r.from < 3).length;
+    if (ticks >= 6) {
+      const filled = new Set(
+        inner.map((l) => {
+          const mx = (l.bbox[0] + l.bbox[2]) / 2;
+          const my = (l.bbox[1] + l.bbox[3]) / 2;
+          return xs.findIndex((x, i) => i < nC && mx >= x && mx <= xs[i + 1]!) * nR + ys.findIndex((y, i) => i < nR && my >= y && my <= ys[i + 1]!);
+        }),
+      );
+      if (filled.size < nR * nC * 0.3) continue;
+    }
     const hasV = vPos.length >= 2;
+    const softRow = new Set(soft.map((s) => ys.findIndex((y) => Math.abs(y - s) < 0.01)).filter((r) => r > 0));
     // Edge presence between grid cells.
     const vEdge = (r: number, c: number) => edgeRule(V, "v", xs[c]!, ys[r]!, ys[r + 1]!);
     const hEdge = (r: number, c: number) => edgeRule(H, "h", ys[r]!, xs[c]!, xs[c + 1]!);
@@ -284,7 +366,7 @@ export function detectTables(rules: Rule[], boxes: Box[], lines: Line[], others:
     const id = (r: number, c: number) => r * nC + c;
     if (hasV) {
       for (let r = 0; r < nR; r++) for (let c = 1; c < nC; c++) if (!vEdge(r, c)) cellDs.join(id(r, c - 1), id(r, c));
-      for (let r = 1; r < nR; r++) for (let c = 0; c < nC; c++) if (!hEdge(r, c)) cellDs.join(id(r - 1, c), id(r, c));
+      for (let r = 1; r < nR; r++) for (let c = 0; c < nC; c++) if (!hEdge(r, c) && !softRow.has(r)) cellDs.join(id(r - 1, c), id(r, c));
     }
     const regions: CellRegion[] = [];
     const owner = new Map<number, CellRegion>();

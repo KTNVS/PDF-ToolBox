@@ -223,14 +223,17 @@ export function sectPrXml(s: Section, ctx: PartContext): string {
   const HDR = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/header";
   const FTR = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer";
   if (s.headerId) x += `<w:headerReference w:type="default" r:id="${ctx.rel(HDR, `${s.headerId}.xml`)}"/>`;
+  if (s.evenHeaderId) x += `<w:headerReference w:type="even" r:id="${ctx.rel(HDR, `${s.evenHeaderId}.xml`)}"/>`;
   if (s.firstHeaderId) x += `<w:headerReference w:type="first" r:id="${ctx.rel(HDR, `${s.firstHeaderId}.xml`)}"/>`;
   if (s.footerId) x += `<w:footerReference w:type="default" r:id="${ctx.rel(FTR, `${s.footerId}.xml`)}"/>`;
+  if (s.evenFooterId) x += `<w:footerReference w:type="even" r:id="${ctx.rel(FTR, `${s.evenFooterId}.xml`)}"/>`;
   if (s.firstFooterId) x += `<w:footerReference w:type="first" r:id="${ctx.rel(FTR, `${s.firstFooterId}.xml`)}"/>`;
   if (s.breakType === "continuous") x += '<w:type w:val="continuous"/>';
   const landscape = s.pageWidth > s.pageHeight;
   x += `<w:pgSz w:w="${twips(s.pageWidth)}" w:h="${twips(s.pageHeight)}"${landscape ? ' w:orient="landscape"' : ""}/>`;
   const m = s.margins;
   x += `<w:pgMar w:top="${twips(m.top)}" w:right="${twips(m.right)}" w:bottom="${twips(m.bottom)}" w:left="${twips(m.left)}" w:header="${twips(m.header)}" w:footer="${twips(m.footer)}" w:gutter="0"/>`;
+  if (s.pageNumberStart !== undefined) x += `<w:pgNumType w:start="${Math.max(0, Math.round(s.pageNumberStart))}"/>`;
   if (s.columns && s.columns.length > 1) {
     x += `<w:cols w:num="${s.columns.length}" w:equalWidth="0">`;
     x += s.columns.map((c, i) => `<w:col w:w="${twips(c.width)}"${i < s.columns!.length - 1 ? ` w:space="${twips(c.space)}"` : ""}/>`).join("");

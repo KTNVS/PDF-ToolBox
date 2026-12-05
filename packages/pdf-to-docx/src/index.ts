@@ -106,7 +106,8 @@ export interface ExportResult {
  */
 export async function exportPdf(pdf: Uint8Array | ArrayBuffer, options: ExportOptions): Promise<ExportResult> {
   const mupdf = await loadMuPdf();
-  const print = options.mode === "print";
+  // Text, JSON and images have no print mode.
+  const print = options.mode === "print" && ["docx", "odt", "pptx", "odp"].includes(options.format);
   // Page images need no font programs.
   // Font programs only matter where text keeps its look.
   const fontless = print || ["md", "txt", "json", "images"].includes(options.format);
@@ -135,8 +136,8 @@ export async function exportPdf(pdf: Uint8Array | ArrayBuffer, options: ExportOp
         files[`page-${String(i + 1).padStart(digits, "0")}.${ext}`] = data;
         options.onProgress?.(k + 1, indices.length);
       }
-      // Always a zip, even for one page. Images are compressed already: the zip only stores them.
-      return result(zipSync(files, { level: 0 }), "zip");
+      // Always a zip, even for one page. PNG, JPEG and WebP are compressed already; SVG is text.
+      return result(zipSync(files, { level: format === "svg" ? 6 : 0 }), "zip");
     }
     if (options.format === "json") return result(strToU8(documentJson(mupdf, src, indices, options, properties)), "json");
 

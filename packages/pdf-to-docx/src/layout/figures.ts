@@ -1,5 +1,5 @@
 import type { Drawing, ImageAsset, Paragraph, PictureChild, ShapeDrawing, ShapeStyle, TextBoxDrawing } from "../doc.ts";
-import type { Fragment, GraphicItem, ImageItem, PathItem, Rect } from "../model.ts";
+import type { Char, Fragment, GraphicItem, ImageItem, PathItem, Rect } from "../model.ts";
 import { area, contains, DisjointSet, expand, height, intersect, intersects, unionAll, width } from "./geom.ts";
 import type { Box } from "./graphics.ts";
 import { buildLines, lineText, type Line } from "./lines.ts";
@@ -221,19 +221,41 @@ export function textBoxForLine(line: Line, ctx: FigureContext): TextBoxDrawing {
 
 /** A text box for a rotated fragment. */
 export function textBoxForRotated(frag: Fragment, ctx: FigureContext): TextBoxDrawing | null {
-  const { lines } = buildLines([{ ...frag, dir: [1, 0] }]);
+  const [dx, dy] = frag.dir;
+  const all = frag.spans.flatMap((s) => s.chars);
+  if (all.length === 0) return null;
+  // Lay the characters out in the text's own frame: positions along the writing direction, on one
+  // baseline. A glyph's advance comes from its upright box, the box of its quad turned by the angle.
+  const pos = (c: Char) => c.ox * dx + c.oy * dy;
+  const u0 = Math.min(...all.map(pos));
+  const [ac, as] = [Math.abs(dx), Math.abs(dy)];
+  const det = ac * ac - as * as;
+  const steps = all.slice(1).map((c, i) => pos(c) - pos(all[i]!)).filter((d) => d > 0);
+  const fallback = steps.length ? steps.sort((a, b) => a - b)[steps.length >> 1]! : frag.size / 2;
+  const advance = (c: Char) => {
+    const a = Math.abs(det) > 0.3 ? (ac * (c.x1 - c.x0) - as * (c.y1 - c.y0)) / det : NaN;
+    return a > 0 ? a : fallback;
+  };
+  const spans = frag.spans.map((s) => ({
+    ...s,
+    chars: s.chars.map((c) => {
+      const x = pos(c) - u0;
+      return { ...c, ox: x, oy: 0, x0: x, x1: x + advance(c), y0: -0.8 * s.size, y1: 0.2 * s.size };
+    }),
+  }));
+  const flat = spans.flatMap((s) => s.chars);
+  // Text length along the writing direction.
+  const along = Math.max(...flat.map((c) => c.x1)) - Math.min(...flat.map((c) => c.x0));
+  const { lines } = buildLines([{ ...frag, dir: [1, 0], baseline: 0, spans, bbox: [0, -0.8 * frag.size, along, 0.2 * frag.size] }]);
   const line = lines[0];
   if (!line) return null;
-  const angle = (Math.atan2(frag.dir[1], frag.dir[0]) * 180) / Math.PI;
+  const angle = (Math.atan2(dy, dx) * 180) / Math.PI;
   const rotation = ((Math.round(angle) % 360) + 360) % 360;
   const chars = line.chars;
-  // Text length along the writing direction.
-  const along = Math.abs(frag.dir[0]) > Math.abs(frag.dir[1]) ? width(frag.bbox) : height(frag.bbox);
   const across = frag.size * 1.25;
   const p = ctx.emptyParagraph();
   p.line = { rule: "exact", value: across };
-  // Rotated text has no shared baseline with its quads; keep everything on one baseline.
-  p.inlines = charsToInlines(chars.map((c) => ({ ...c, oy: 0 })), { ...ctx.run, baseline: 0, justified: false });
+  p.inlines = charsToInlines(chars, { ...ctx.run, baseline: 0, justified: false });
   // Room to spare (the box is centred, unfilled and unbordered): Word's font can run longer than
   // the PDF's, and LibreOffice wraps vertical text despite wrap="none".
   const w = along * 1.15 + frag.size;
@@ -313,7 +335,10 @@ export function buildFigures(
         continue;
       }
     }
-    items.push({ bbox: g.kind === "image" ? g.visible : g.bbox, z: g.z, g });
+    // A path's extent is what its clip leaves visible (plot curves run past the axes).
+    const box = g.kind === "image" ? g.visible : g.kind === "path" && g.clip ? intersect(g.bbox, g.clip) : g.bbox;
+    if (box[2] < box[0] || box[3] < box[1]) continue;
+    items.push({ bbox: box, z: g.z, g });
   }
 
   // Cluster: vector items join when close; images join only when they overlap something.
@@ -343,12 +368,25 @@ export function buildFigures(
     // Plain filled boxes only take text inside them; real drawings also take labels hugging them.
     const drawn = members.some((m) => m.g.kind === "image" || (m.g.kind === "path" && !boxSources.has(m.g)));
     if (vectorCount > 0 && (width(bbox) > 4 || height(bbox) > 4) && (drawn || area(bbox) < pageArea * 0.5)) {
+      // A plot's tick labels (short, small or numeric) may sit further out than other labels.
+      const plot = drawn && width(bbox) > 30 && height(bbox) > 30;
       const near = expand(bbox, drawn ? 6 : 0);
+      const farNear = expand(bbox, plot ? 12 : drawn ? 6 : 0);
+      const tick = (l: Line, text: string) => text.length <= 12 && (l.size <= 8 || /^[\d\s.,%+\-−–×^()eE]+$/.test(text));
       for (const l of lines) {
         if (usedLines.has(l)) continue;
         const text = lineText(l).trim();
-        if (contains(bbox, l.bbox, 1.5) || (contains(near, l.bbox, 0) && text.length <= 40 && width(l.bbox) <= width(bbox) + 8)) {
-          labels.push(l);
+        const short = text.length <= 40 && width(l.bbox) <= width(bbox) + 8;
+        if (contains(bbox, l.bbox, 1.5) || (short && (contains(near, l.bbox, 0) || (tick(l, text) && contains(farNear, l.bbox, 0))))) labels.push(l);
+      }
+      // Axis titles beyond the tick labels: text no larger than the labels, next to them.
+      if (plot && labels.length > 0) {
+        const around = expand(unionAll(labels.map((l) => l.bbox)), 6);
+        const maxSize = Math.min(8.5, Math.max(...labels.map((l) => l.size)) + 0.5);
+        for (const l of lines) {
+          if (usedLines.has(l) || labels.includes(l)) continue;
+          const fits = lineText(l).trim().length <= 40 && width(l.bbox) <= width(bbox) + 8;
+          if (l.size <= maxSize && fits && contains(expand(bbox, 24), l.bbox, 0) && intersects(around, l.bbox, 0)) labels.push(l);
         }
       }
       // A figure that would swallow lots of running text is really a decorated text area.

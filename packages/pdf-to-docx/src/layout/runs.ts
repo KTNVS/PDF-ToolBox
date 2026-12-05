@@ -1,6 +1,6 @@
 import type { Inline, RunStyle } from "../doc.ts";
 import type { LinkItem } from "../model.ts";
-import { mapFont, type Metrics } from "./fonts.ts";
+import { charAdvance, mapFont, sizeRatio, wordSize, type Metrics } from "./fonts.ts";
 import type { StyledChar } from "./lines.ts";
 
 export interface RunOptions {
@@ -30,7 +30,7 @@ export function styleOf(c: StyledChar, baseline: number, fallbackFont: string): 
   const shift = baseline - c.oy;
   return {
     font: family,
-    size: Math.round(c.size * 4) / 4,
+    size: wordSize(c.size),
     bold: m.bold,
     italic: m.italic,
     underline: c.underline ? "single" : "none",
@@ -40,7 +40,7 @@ export function styleOf(c: StyledChar, baseline: number, fallbackFont: string): 
     vertAlign: "baseline",
     charSpacing: 0,
     position: Math.abs(shift) > Math.max(0.6, c.size * 0.1) ? Math.round(shift * 2) / 2 : 0,
-    smallCaps: false,
+    smallCaps: c.smallCaps ?? false,
     scale: 100,
     rtl: isRtl(c.c),
   };
@@ -80,12 +80,11 @@ export function logicalOrder<T extends { c: string; x0: number }>(chars: T[]): T
 export const SYMBOL_PUA: Record<string, string> = { "•": "", "·": "" };
 
 const styleKey = (s: RunStyle) =>
-  `${s.font}|${s.size}|${s.bold}|${s.italic}|${s.underline}|${s.strike}|${s.color}|${s.shading}|${s.position}|${s.rtl}`;
+  `${s.font}|${s.size}|${s.bold}|${s.italic}|${s.underline}|${s.strike}|${s.color}|${s.shading}|${s.position}|${s.rtl}|${s.smallCaps}`;
 
 /** Average extra spacing per character that makes the substitute font as wide as the PDF text. */
 function spacingCorrection(chars: StyledChar[], next: StyledChar | null, opts: RunOptions): number {
   const m = mapFont(chars[0]!.font);
-  if (!m.metrics) return 0;
   let pdf = 0;
   let sub = 0;
   let n = 0;
@@ -94,14 +93,15 @@ function spacingCorrection(chars: StyledChar[], next: StyledChar | null, opts: R
     const after = i + 1 < chars.length ? chars[i + 1]! : next;
     const isSpace = c.c === " ";
     if (isSpace && opts.justified && !opts.naturalSpace) continue;
-    const w = opts.metrics.advance(m.metrics, m.bold, m.italic, c.c);
-    if (w === null) return 0;
     // Pen advance in the PDF; the last char of a line uses its glyph box.
     let adv = after && after.oy === c.oy && after.ox > c.ox ? after.ox - c.ox : c.x1 - c.x0;
     if (adv > c.size * 1.5) adv = c.x1 - c.x0;
     if (isSpace && opts.justified && opts.naturalSpace) adv = opts.naturalSpace * c.size;
+    // Word's width: the substitute's metrics, or (same font) the PDF's advance at Word's size.
+    const known = charAdvance(m, opts.metrics, c);
+    if (known === null && (m.metrics || m.embedded)) return 0;
     pdf += adv;
-    sub += w * c.size;
+    sub += known !== null ? known * wordSize(c.size) : adv * sizeRatio(c.size);
     n++;
   }
   if (n < 2) return 0;

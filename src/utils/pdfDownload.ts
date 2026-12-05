@@ -14,12 +14,6 @@ export interface DownloadOptions {
   dpi: 150 | 300;
 }
 
-export const DEFAULT_DOWNLOAD_OPTIONS: DownloadOptions = {
-  optimise: true,
-  removeMetadata: false,
-  flatten: false,
-  dpi: 150,
-};
 
 export interface DownloadProgress {
   done: number;

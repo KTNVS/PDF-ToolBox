@@ -234,7 +234,9 @@ export function textBoxForRotated(frag: Fragment, ctx: FigureContext): TextBoxDr
   p.line = { rule: "exact", value: across };
   // Rotated text has no shared baseline with its quads; keep everything on one baseline.
   p.inlines = charsToInlines(chars.map((c) => ({ ...c, oy: 0 })), { ...ctx.run, baseline: 0, justified: false });
-  const w = along + frag.size * 0.5;
+  // Room to spare (the box is centred, unfilled and unbordered): Word's font can run longer than
+  // the PDF's, and LibreOffice wraps vertical text despite wrap="none".
+  const w = along * 1.15 + frag.size;
   const ccx = (frag.bbox[0] + frag.bbox[2]) / 2;
   const ccy = (frag.bbox[1] + frag.bbox[3]) / 2;
   // Quarter turns use vertical text in an upright box, which every reader supports.

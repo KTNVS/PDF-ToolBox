@@ -1,6 +1,8 @@
-import { useRef, useState } from "react";
+import { useState } from "react";
 import type { LoadedPdf } from "../types/pdf";
-import { DownloadCard } from "./DownloadCard";
+import { downloadBlob } from "../utils/download";
+import { downloadFilename } from "../utils/pdfDownload";
+import { ExportCard } from "./ExportCard";
 import { Icon } from "./Icon";
 
 interface ToolSidebarProps {
@@ -10,26 +12,38 @@ interface ToolSidebarProps {
 }
 
 export function ToolSidebar({ pdf, onPrint, onOpenInfo }: ToolSidebarProps) {
-  const [isDownloadOpen, setIsDownloadOpen] = useState(false);
-  const downloadButtonRef = useRef<HTMLButtonElement>(null);
+  const [isExportOpen, setIsExportOpen] = useState(false);
 
   return (
     <aside className="tool-sidebar">
       <div className="tool-sidebar-list">
         <button
-          ref={downloadButtonRef}
           type="button"
-          className={
-            isDownloadOpen && pdf ? "tool-button tool-button-active" : "tool-button"
-          }
+          className="tool-button"
           title="Download"
           aria-label="Download"
-          aria-haspopup="dialog"
-          aria-expanded={isDownloadOpen && Boolean(pdf)}
-          onClick={() => setIsDownloadOpen((open) => !open)}
+          onClick={() => {
+            // The PDF as it is now, edits included. Page ranges and other options are in Export.
+            if (pdf) downloadBlob(pdf.file, downloadFilename(pdf.name, Array.from({ length: pdf.pageCount }, (_, i) => i + 1), pdf.pageCount));
+          }}
           disabled={!pdf}
         >
           <Icon name="download" className="tool-icon" />
+        </button>
+
+        <button
+          type="button"
+          className={
+            isExportOpen && pdf ? "tool-button tool-button-active" : "tool-button"
+          }
+          title="Export"
+          aria-label="Export"
+          aria-haspopup="dialog"
+          aria-expanded={isExportOpen && Boolean(pdf)}
+          onClick={() => setIsExportOpen(true)}
+          disabled={!pdf}
+        >
+          <Icon name="export" className="tool-icon" />
         </button>
 
         <button
@@ -56,13 +70,8 @@ export function ToolSidebar({ pdf, onPrint, onOpenInfo }: ToolSidebarProps) {
         </button>
       </div>
 
-      {isDownloadOpen && pdf && (
-        <DownloadCard
-          key={pdf.id}
-          pdf={pdf}
-          anchorRef={downloadButtonRef}
-          onClose={() => setIsDownloadOpen(false)}
-        />
+      {isExportOpen && pdf && (
+        <ExportCard key={pdf.id} pdf={pdf} onClose={() => setIsExportOpen(false)} />
       )}
     </aside>
   );

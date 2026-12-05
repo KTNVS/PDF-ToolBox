@@ -1,4 +1,4 @@
-import type { Block, Drawing, Footnote, HeaderFooter, Paragraph, ParagraphStyleDef, Section, WordDocument } from "../doc.ts";
+import type { Block, Drawing, Footnote, HeaderFooter, Inline, Paragraph, ParagraphStyleDef, Section, WordDocument } from "../doc.ts";
 import type { PdfSource } from "../extract/document.ts";
 import type { MuPdf } from "../extract/mupdfLoader.ts";
 import type { Fragment, GraphicItem, PageModel, PathItem, Rect } from "../model.ts";
@@ -8,7 +8,7 @@ import { layoutFlow, type FlowItem } from "./flow.ts";
 import { mapFont, Metrics } from "./fonts.ts";
 import { area, intersect, median, overlapArea } from "./geom.ts";
 import { classify, dedupe } from "./graphics.ts";
-import { detectRepeated, insertPageFields } from "./headerFooter.ts";
+import { detectRepeated, insertPageFields, type RepeatedBand } from "./headerFooter.ts";
 import { buildLines, type Line } from "./lines.ts";
 import type { FlowContext, ParagraphMeta } from "./paragraphs.ts";
 import { buildMath, setCmIsMath, type MathRule } from "./math.ts";
@@ -23,7 +23,7 @@ export interface LayoutOptions {
   signal?: { throwIfAborted(): void };
 }
 
-interface PageAnalysis {
+export interface PageAnalysis {
   /** Footnotes moved out of the page flow, and where the footnote area ends. */
   notes: FoundNote[];
   noteBottom: number;
@@ -63,7 +63,7 @@ export function emptyParagraph(): Paragraph {
   };
 }
 
-function hashBytes(data: Uint8Array): string {
+export function hashBytes(data: Uint8Array): string {
   let h = 0x811c9dc5;
   for (let i = 0; i < data.length; i++) {
     h ^= data[i]!;
@@ -85,7 +85,35 @@ function mode<T>(entries: Iterable<[T, number]>, fallback: T): T {
   return best;
 }
 
-export function layoutDocument(mupdf: MuPdf, src: PdfSource, indices: number[], options: LayoutOptions): WordDocument {
+export interface AnalyseOptions extends LayoutOptions {
+  /** Move footnotes out of the page flow (default true). Slides keep them as page text. */
+  footnotes?: boolean;
+  /** Fit justified lines with Word's squeezed spaces (default true). Slides don't squeeze. */
+  squeeze?: boolean;
+}
+
+/** Everything pass 1 learns about the pages, shared by the flowing (Word) and positioned (slides) layouts. */
+export interface DocumentAnalysis {
+  meta: ReturnType<PdfSource["meta"]>;
+  pageCount: number;
+  analyses: PageAnalysis[];
+  header: RepeatedBand | null;
+  footer: RepeatedBand | null;
+  bodySize: number;
+  bodyFont: string;
+  bodyColor: string;
+  lineRatio: number;
+  runCtx: FlowContext["run"];
+  flowCtx: FlowContext;
+  paraMeta: Map<Paragraph, ParagraphMeta>;
+  anchorName: (page: number) => string | null;
+}
+
+/**
+ * Pass 1: extracts and analyses every page: lines, maths, decorations, tables, figures, footnotes,
+ * and repeated headers and footers.
+ */
+export function analyseDocument(mupdf: MuPdf, src: PdfSource, indices: number[], options: AnalyseOptions): DocumentAnalysis {
   const metrics = new Metrics(mupdf);
   const meta = src.meta();
   const pageCount = indices.length;
@@ -147,7 +175,7 @@ export function layoutDocument(mupdf: MuPdf, src: PdfSource, indices: number[], 
 
   const paraMeta = new Map<Paragraph, ParagraphMeta>();
   const runCtx = { metrics, fallbackFont: bodyFont, pageAnchor: anchorName };
-  const flowCtx: FlowContext = { run: runCtx, lineRatio, emptyParagraph, meta: paraMeta, lists: [] };
+  const flowCtx: FlowContext = { run: runCtx, lineRatio, emptyParagraph, meta: paraMeta, lists: [], squeeze: options.squeeze !== false };
 
   // Headers and footers.
   const pageInfo = pages.map((p, i) => ({
@@ -166,7 +194,7 @@ export function layoutDocument(mupdf: MuPdf, src: PdfSource, indices: number[], 
     const hf = new Set<Line>([...(header?.perPage[pi] ?? []), ...(footer?.perPage[pi] ?? [])]);
     let lines = rawLines.filter((l) => !hf.has(l));
     // Footnotes leave the page flow; their marks in the body become references.
-    const fn = detectFootnotes(lines, page.graphics, page.height, bodySize);
+    const fn = options.footnotes === false ? null : detectFootnotes(lines, page.graphics, page.height, bodySize);
     if (fn) {
       lines = lines.filter((l) => !fn.lines.has(l));
       for (const n of fn.notes) {
@@ -234,6 +262,11 @@ export function layoutDocument(mupdf: MuPdf, src: PdfSource, indices: number[], 
     options.onProgress?.(indices.length + pi + 1, indices.length * 2);
   });
 
+  return { meta, pageCount, analyses, header, footer, bodySize, bodyFont, bodyColor, lineRatio, runCtx, flowCtx, paraMeta, anchorName };
+}
+
+export function layoutDocument(mupdf: MuPdf, src: PdfSource, indices: number[], options: LayoutOptions): WordDocument {
+  const { meta, pageCount, analyses, header, footer, bodySize, bodyFont, bodyColor, lineRatio, runCtx, flowCtx, paraMeta, anchorName } = analyseDocument(mupdf, src, indices, options);
   // Margins per page size, from the flow content of all pages of that size.
   const sizeKey = (p: PageModel) => `${Math.round(p.width)}x${Math.round(p.height)}`;
   const margins = new Map<string, Section["margins"]>();
@@ -518,15 +551,26 @@ export function layoutDocument(mupdf: MuPdf, src: PdfSource, indices: number[], 
       p0.ftr = p1.ftr;
     }
   }
+  // Word and LibreOffice may drop space before at the top of a page, but not an empty line's
+  // height: the page's top gap goes into a spacer paragraph that carries the break. Drawings
+  // anchored to the first paragraph move to the spacer, whose top is where theirs was measured from.
   const pageBreakBefore = (blocks: Block[]) => {
     const first = blocks[0];
-    if (first && first.type === "p") first.pageBreakBefore = true;
-    else {
-      const p = emptyParagraph();
-      p.line = { rule: "exact", value: 0.05 };
-      p.pageBreakBefore = true;
-      blocks.unshift(p);
+    if (first && first.type === "p" && first.spaceBefore < 0.5) {
+      first.pageBreakBefore = true;
+      return;
     }
+    const p = emptyParagraph();
+    p.line = { rule: "exact", value: 0.05 };
+    p.pageBreakBefore = true;
+    if (first && first.type === "p") {
+      p.line.value = first.spaceBefore;
+      first.spaceBefore = 0;
+      const anchored = (i: Inline) => i.type === "drawing" && i.drawing.placement.kind === "anchor" && i.drawing.placement.yFrom === "paragraph";
+      p.inlines = first.inlines.filter(anchored);
+      first.inlines = first.inlines.filter((i) => !anchored(i));
+    }
+    blocks.unshift(p);
   };
   let current: Segment | null = null;
   outPages.forEach((o, k) => {
@@ -591,28 +635,11 @@ export function layoutDocument(mupdf: MuPdf, src: PdfSource, indices: number[], 
     body.push(...sg.blocks);
   });
 
-  // Headings: larger or bold short paragraphs at top level.
-  const styles: ParagraphStyleDef[] = [];
-  const candidates: { p: Paragraph; m: ParagraphMeta; bySize: boolean }[] = [];
-  for (const b of body) {
-    if (b.type !== "p") continue;
-    const m = paraMeta.get(b);
-    if (!m || m.list || m.lines > 3 || m.chars === 0 || m.chars > 160) continue;
-    if (m.size >= bodySize * 1.18) candidates.push({ p: b, m, bySize: true });
-    else if (m.bold && m.lines === 1 && m.chars <= 90 && Math.abs(m.size - bodySize) < 0.6) candidates.push({ p: b, m, bySize: false });
-  }
-  const levels = [...new Set(candidates.filter((c) => c.bySize).map((c) => Math.round(c.m.size * 2) / 2))].sort((a, b) => b - a);
-  const used = new Set<number>();
-  for (const c of candidates) {
-    let level = c.bySize ? levels.indexOf(Math.round(c.m.size * 2) / 2) : levels.length;
-    level = Math.min(level, 5);
-    c.p.styleId = `Heading${level + 1}`;
-    c.p.outlineLevel = null;
-    used.add(level);
-  }
-  for (const level of [...used].sort()) {
-    styles.push({ id: `Heading${level + 1}`, name: `heading ${level + 1}`, basedOn: "Normal", next: "Normal", outlineLevel: level, run: {} });
-  }
+  const styles = assignHeadings(
+    body.filter((b): b is Paragraph => b.type === "p"),
+    paraMeta,
+    bodySize,
+  );
 
   return {
     body,
@@ -631,5 +658,32 @@ export function layoutDocument(mupdf: MuPdf, src: PdfSource, indices: number[], 
     defaults: { font: bodyFont, size: bodySize, color: bodyColor },
     lists: flowCtx.lists,
     properties: { title: meta.title, author: meta.author, subject: meta.subject, keywords: meta.keywords },
+    fonts: src.fonts?.files() ?? [],
   };
+}
+
+/**
+ * Headings: short paragraphs at top level that are larger than the body text (a level per size,
+ * largest first), or bold at body size (the level below). Sets their style id and returns the
+ * heading styles used.
+ */
+export function assignHeadings(paragraphs: Paragraph[], paraMeta: Map<Paragraph, ParagraphMeta>, bodySize: number): ParagraphStyleDef[] {
+  const candidates: { p: Paragraph; m: ParagraphMeta; bySize: boolean }[] = [];
+  for (const p of paragraphs) {
+    const m = paraMeta.get(p);
+    if (!m || m.list || m.lines > 3 || m.chars === 0 || m.chars > 160) continue;
+    if (m.size >= bodySize * 1.18) candidates.push({ p, m, bySize: true });
+    else if (m.bold && m.lines === 1 && m.chars <= 90 && Math.abs(m.size - bodySize) < 0.6) candidates.push({ p, m, bySize: false });
+  }
+  const levels = [...new Set(candidates.filter((c) => c.bySize).map((c) => Math.round(c.m.size * 2) / 2))].sort((a, b) => b - a);
+  const used = new Set<number>();
+  for (const c of candidates) {
+    const level = Math.min(c.bySize ? levels.indexOf(Math.round(c.m.size * 2) / 2) : levels.length, 5);
+    c.p.styleId = `Heading${level + 1}`;
+    c.p.outlineLevel = null;
+    used.add(level);
+  }
+  return [...used]
+    .sort()
+    .map((level) => ({ id: `Heading${level + 1}`, name: `heading ${level + 1}`, basedOn: "Normal", next: "Normal", outlineLevel: level, run: {} }));
 }

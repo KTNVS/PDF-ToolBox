@@ -11,9 +11,12 @@ for (const [path, svg] of Object.entries(sources)) {
 }
 
 export type IconName =
+  | "align-left"
   | "arrow-down"
   | "arrow-left"
   | "arrow-right"
+  | "braces"
+  | "camera"
   | "chevron-down"
   | "chevron-left"
   | "chevron-right"
@@ -21,11 +24,22 @@ export type IconName =
   | "cursor"
   | "database"
   | "download"
+  | "export"
+  | "feather"
+  | "file"
+  | "file-text"
+  | "gem"
+  | "hash"
   | "help"
+  | "images"
   | "minus"
+  | "pen-tool"
+  | "pencil"
   | "plus"
+  | "presentation"
   | "print"
-  | "shield-check";
+  | "shield-check"
+  | "type";
 
 interface IconProps {
   name: IconName;

@@ -1,7 +1,7 @@
 import type { MathNode } from "../doc.ts";
 import { isMathKind } from "../extract/texfonts.ts";
 import type { PathItem } from "../model.ts";
-import type { Line, StyledChar } from "./lines.ts";
+import { mergeChars, type Line, type StyledChar } from "./lines.ts";
 
 /**
  * Rebuilds mathematics from positioned glyphs: fractions, radicals, accents, big operators with
@@ -301,7 +301,7 @@ export function buildMath(lines: Line[], rules: MathRule[]): MathPass {
     if (host) pseudo.oy = host.baseline;
     else if (Number.isNaN(hostBaseline)) pseudo.oy = (comp.top + comp.bottom) / 2 + 0.25 * comp.size;
     if (host) {
-      host.chars = [...host.chars, pseudo].sort((a, b) => a.x0 - b.x0);
+      host.chars = mergeChars(host.chars, [pseudo]);
       host.bbox = [Math.min(host.bbox[0], comp.x0), Math.min(host.bbox[1], comp.top), Math.max(host.bbox[2], comp.x1), Math.max(host.bbox[3], comp.bottom)];
     } else {
       out.push({ id: -1, bbox: [comp.x0, comp.top, comp.x1, comp.bottom], baseline: hostBaseline, size: comp.size, chars: [pseudo], dir: [1, 0] });
@@ -336,7 +336,9 @@ export function buildMath(lines: Line[], rules: MathRule[]): MathPass {
  */
 function joinMathLines(lines: Line[]): Line[] {
   const merge = (host: Line, l: Line) => {
-    host.chars = [...host.chars, ...l.chars].sort((a, b) => a.x0 - b.x0);
+    // Prose on either side of a join is separated by a word space (stretched in justified text, up
+    // to the largest gap joined here); maths is not.
+    host.chars = mergeChars(host.chars, l.chars, (p, n) => !isMathChar(p) && !isMathChar(n), 0.9);
     host.bbox = [Math.min(host.bbox[0], l.bbox[0]), Math.min(host.bbox[1], l.bbox[1]), Math.max(host.bbox[2], l.bbox[2]), Math.max(host.bbox[3], l.bbox[3])];
   };
   // Maths, or bare TeX symbols (a bracket left behind when its neighbours moved into a fraction).

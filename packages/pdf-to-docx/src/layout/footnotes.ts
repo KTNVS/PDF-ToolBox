@@ -85,21 +85,38 @@ export function detectFootnotes(lines: Line[], graphics: GraphicItem[], pageHeig
   if (notes.length === 0) return null;
   // Each mark must appear raised in the body above, outside maths.
   const body = sorted.filter((l) => !area.includes(l) && l.bbox[3] <= top + 1);
-  for (const n of notes) {
-    for (const l of body) {
+  /** Where a note's reference is: the mark, raised, after a word (not an exponent like x² or 10³). */
+  const findRef = (n: FoundNote, fromLine: number, fromChar: number): [number, number] | null => {
+    for (let li = fromLine; li < body.length; li++) {
+      const l = body[li]!;
       const ink = l.chars;
-      for (let i = 0; i < ink.length && n.refChars.length === 0; i++) {
+      const isRaised = (c: StyledChar | undefined) => !!c && l.baseline - c.oy > 0.2 * l.size && c.size < l.size * 0.85 && !c.math;
+      for (let i = li === fromLine ? fromChar : 0; i < ink.length; i++) {
         const seq = ink.slice(i, i + n.mark.length);
         if (seq.length !== n.mark.length || seq.map((c) => c.c).join("") !== n.mark) continue;
-        if (!seq.every((c) => l.baseline - c.oy > 0.2 * l.size && c.size < l.size * 0.85 && !c.math)) continue;
+        if (!seq.every(isRaised)) continue;
+        // The whole raised run: "1" is not a reference inside a raised "12".
+        const after = ink[i + n.mark.length];
+        if (isRaised(after) && /[\p{L}\p{N}]/u.test(after!.c)) continue;
         const before = ink[i - 1];
-        // A superscript right after text (not an exponent inside a formula).
+        if (before && isRaised(before) && /[\p{L}\p{N}]/u.test(before.c)) continue;
+        // Inside a TeX formula, or the exponent of a number or of a one-letter variable.
         if (before && before.font.tex && before.font.tex !== "tx" && before.font.tex !== "t1") continue;
-        n.refChars = seq;
+        if (before && /\p{N}/u.test(before.c)) continue;
+        if (before && /\p{L}/u.test(before.c) && !/\p{L}/u.test(ink[i - 2]?.c ?? "")) continue;
+        return [li, i];
       }
-      if (n.refChars.length) break;
     }
-    if (n.refChars.length === 0) return null;
+    return null;
+  };
+  // References come in the notes' order; columns can upset that, so fall back to the whole body.
+  let cursor: [number, number] = [0, 0];
+  for (const n of notes) {
+    const at = findRef(n, cursor[0], cursor[1]) ?? findRef(n, 0, 0);
+    if (!at) return null;
+    const [li, i] = at;
+    n.refChars = body[li]!.chars.slice(i, i + n.mark.length);
+    cursor = [li, i + n.mark.length];
   }
   return { notes, lines: new Set(area), separator };
 }

@@ -1,8 +1,9 @@
 import type { Color, Device, Document, PDFPage, Page } from "mupdf";
 import type { DocumentModel, LinkItem, OutlineEntry, PageModel, Rect } from "../model.ts";
+import { FontLibrary } from "./fonts.ts";
 import { extractGraphics } from "./graphics.ts";
 import type { MuPdf } from "./mupdfLoader.ts";
-import { extractText } from "./text.ts";
+import { extractText, type TextContext } from "./text.ts";
 
 export interface RenderOptions {
   /** Pixels per inch. */
@@ -11,16 +12,23 @@ export interface RenderOptions {
   withoutText: boolean;
   /** Transparent background instead of white. */
   transparent: boolean;
+  /** Only the text and small shapes inside the region (an equation), on a transparent background. */
+  inkOnly?: boolean;
 }
 
 /** Opens a PDF and keeps it open for extraction and on-demand region rendering. */
 export class PdfSource {
   readonly pageCount: number;
+  /** The PDF's embedded fonts, rebuilt for the DOCX; null when fonts aren't embedded. */
+  readonly fonts: FontLibrary | null;
   private readonly doc: Document;
   private readonly mupdf: MuPdf;
+  private readonly text: TextContext;
 
-  constructor(mupdf: MuPdf, data: Uint8Array) {
+  constructor(mupdf: MuPdf, data: Uint8Array, options: { embedFonts?: boolean } = {}) {
     this.mupdf = mupdf;
+    this.fonts = options.embedFonts === false ? null : new FontLibrary();
+    this.text = { fonts: new Map(), library: this.fonts };
     this.doc = mupdf.Document.openDocument(data, "application/pdf");
     if (this.doc.needsPassword()) {
       this.doc.destroy();
@@ -72,8 +80,9 @@ export class PdfSource {
     try {
       const bounds = page.getBounds() as Rect;
       const offset: [number, number] = [bounds[0], bounds[1]];
-      const { items, invisibleOrigins } = extractGraphics(this.mupdf, page, offset, bounds);
-      const fragments = extractText(page, offset, invisibleOrigins);
+      this.fonts?.scanPage(page);
+      const { items, invisibleOrigins, glyphs } = extractGraphics(this.mupdf, page, offset, bounds);
+      const fragments = extractText(page, offset, invisibleOrigins, glyphs, this.text);
       const model: PageModel = {
         index,
         width: bounds[2] - bounds[0],
@@ -110,6 +119,59 @@ export class PdfSource {
     return out;
   }
 
+  /** Renders a whole page to JPEG, for image-only ("print") exports. The size is the page's, in points. */
+  renderPage(index: number, dpi: number): { jpeg: Uint8Array; width: number; height: number } {
+    const { mupdf } = this;
+    const page = this.doc.loadPage(index);
+    try {
+      const [x0, y0, x1, y1] = page.getBounds();
+      const s = dpi / 72;
+      const pix = page.toPixmap(mupdf.Matrix.scale(s, s), mupdf.ColorSpace.DeviceRGB, false, true);
+      try {
+        return { jpeg: pix.asJPEG(85, false).slice(), width: x1 - x0, height: y1 - y0 };
+      } finally {
+        pix.destroy();
+      }
+    } finally {
+      page.destroy();
+    }
+  }
+
+  /** A whole page as SVG, its text drawn as shapes so it looks the same without the fonts. */
+  renderPageSvg(index: number): Uint8Array {
+    const { mupdf } = this;
+    const page = this.doc.loadPage(index);
+    const buffer = new mupdf.Buffer();
+    try {
+      const writer = new mupdf.DocumentWriter(buffer, "svg", "text=path");
+      const device = writer.beginPage(page.getBounds());
+      page.run(device, mupdf.Matrix.identity);
+      writer.endPage();
+      writer.close();
+      return buffer.asUint8Array().slice();
+    } finally {
+      buffer.destroy();
+      page.destroy();
+    }
+  }
+
+  /** Renders a whole page to a PNG or JPEG file (JPEG quality 1-100). */
+  renderPageImage(index: number, dpi: number, format: "png" | "jpeg", quality = 90): Uint8Array {
+    const { mupdf } = this;
+    const page = this.doc.loadPage(index);
+    try {
+      const s = dpi / 72;
+      const pix = page.toPixmap(mupdf.Matrix.scale(s, s), mupdf.ColorSpace.DeviceRGB, false, true);
+      try {
+        return (format === "png" ? pix.asPNG() : pix.asJPEG(Math.max(1, Math.min(100, Math.round(quality))), false)).slice();
+      } finally {
+        pix.destroy();
+      }
+    } finally {
+      page.destroy();
+    }
+  }
+
   /** Renders a region of a page (page-local points, in the page model's scale) to PNG. */
   renderRegion(index: number, scaledRegion: Rect, options: RenderOptions, scale = 1): { png: Uint8Array; width: number; height: number } {
     const { mupdf } = this;
@@ -122,11 +184,18 @@ export class PdfSource {
       const y0 = Math.floor((region[1] + bounds[1]) * s);
       const x1 = Math.ceil((region[2] + bounds[0]) * s);
       const y1 = Math.ceil((region[3] + bounds[1]) * s);
-      const pix = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [x0, y0, x1, y1], options.transparent);
-      pix.clear(options.transparent ? 0 : 255);
+      const pix = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [x0, y0, x1, y1], options.transparent || options.inkOnly === true);
+      // clear() with a value makes every pixel opaque; without one, transparent.
+      if (options.transparent || options.inkOnly) pix.clear();
+      else pix.clear(255);
       const draw = new mupdf.DrawDevice(mupdf.Matrix.scale(s, s), pix);
       try {
-        if (options.withoutText) {
+        if (options.inkOnly) {
+          const filter = inkFilter(mupdf, draw, [region[0] + bounds[0], region[1] + bounds[1], region[2] + bounds[0], region[3] + bounds[1]]);
+          page.run(filter, mupdf.Matrix.identity);
+          filter.close();
+          filter.destroy();
+        } else if (options.withoutText) {
           const filter = textFilter(mupdf, draw);
           page.run(filter, mupdf.Matrix.identity);
           filter.close();
@@ -146,6 +215,37 @@ export class PdfSource {
       page.destroy();
     }
   }
+}
+
+/**
+ * Passes on text and the small vector shapes inside `region` (fraction bars, radical signs); leaves
+ * out backgrounds, images and shading. `region` is in the page's own coordinates.
+ */
+function inkFilter(mupdf: MuPdf, target: Device, region: Rect): Device {
+  const inside = (r: Rect) => r[0] >= region[0] - 1 && r[1] >= region[1] - 1 && r[2] <= region[2] + 1 && r[3] <= region[3] + 1;
+  const noStroke = new mupdf.StrokeState({ lineCap: "Butt", lineJoin: "Miter", lineWidth: 0, miterLimit: 10 });
+  return new mupdf.Device({
+    fillText: (t, m, cs, c, a) => target.fillText(t, m, cs, c as Color, a),
+    strokeText: (t, s, m, cs, c, a) => target.strokeText(t, s, m, cs, c as Color, a),
+    fillPath: (p, e, m, cs, c, a) => {
+      if (inside(p.getBounds(noStroke, m))) target.fillPath(p, e, m, cs, c as Color, a);
+    },
+    strokePath: (p, s, m, cs, c, a) => {
+      if (inside(p.getBounds(s, m))) target.strokePath(p, s, m, cs, c as Color, a);
+    },
+    clipPath: (...a) => target.clipPath(...a),
+    clipStrokePath: (...a) => target.clipStrokePath(...a),
+    clipText: (...a) => target.clipText(...a),
+    clipStrokeText: (...a) => target.clipStrokeText(...a),
+    clipImageMask: (...a) => target.clipImageMask(...a),
+    popClip: () => target.popClip(),
+    beginMask: (r, l, cs, c) => target.beginMask(r, l, cs, c as Color),
+    endMask: () => target.endMask(),
+    beginGroup: (...a) => target.beginGroup(...a),
+    endGroup: () => target.endGroup(),
+    beginTile: (...a) => target.beginTile(...a),
+    endTile: () => target.endTile(),
+  });
 }
 
 /** Word's largest page side: 22 inches. */

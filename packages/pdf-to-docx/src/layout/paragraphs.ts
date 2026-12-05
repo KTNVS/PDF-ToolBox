@@ -1,6 +1,6 @@
 import type { Inline, ListDef, Paragraph, TabStop } from "../doc.ts";
 import { median } from "./geom.ts";
-import { isBulletChar, MARKER_RE, type Line, type StyledChar } from "./lines.ts";
+import { isBulletChar, isSymbolBullet, lineText, MARKER_RE, mergeChars, type Line, type StyledChar } from "./lines.ts";
 import { charsToInlines, isRtlText, logicalOrder, styleOf, SYMBOL_PUA, type RunOptions } from "./runs.ts";
 import { addSpacing, fitLineBreaks } from "./fit.ts";
 import { isMathChar, mathFromChars } from "./math.ts";
@@ -45,6 +45,11 @@ export interface FlowContext {
   run: Omit<RunOptions, "baseline" | "justified">;
   /** Typical line pitch as a multiple of font size, for single-line paragraphs. */
   lineRatio: number;
+  /**
+   * Justified lines may squeeze their spaces when fitting breaks, as Word and LibreOffice Writer
+   * do (default true). PowerPoint and Impress don't.
+   */
+  squeeze?: boolean;
   emptyParagraph: () => Paragraph;
   meta: Map<Paragraph, ParagraphMeta>;
 }
@@ -58,7 +63,8 @@ export function mergeRows(lines: Line[]): Line[] {
   for (const l of sorted) {
     const last = rows[rows.length - 1];
     if (last && Math.abs(last.baseline - l.baseline) <= 0.3 * Math.min(last.size, l.size)) {
-      const chars = [...last.chars, ...l.chars].sort((a, b) => a.x0 - b.x0);
+      // Gaps short of a tab (see `segments`) are word spaces, often stretched by justification.
+      const chars = mergeChars(last.chars, l.chars, true, 1.5);
       rows[rows.length - 1] = {
         ...last,
         chars,
@@ -79,6 +85,17 @@ function trimmed(line: Line): StyledChar[] {
 }
 
 const left = (l: Line) => trimmed(l)[0]?.x0 ?? l.bbox[0];
+/** Margin kerning (microtype) lets a line's trailing hyphen or punctuation stick out past the right edge. */
+const OVERHANG_RE = /[-\u2010\u2011\u2013\u2014,.;:!?'\u2019"\u201d)\]]$/;
+const overhang = (l: Line) => (OVERHANG_RE.test(trimmed(l).at(-1)?.c ?? "") ? 0.2 * l.size : 0);
+/** Lines that end at the same right edge, allowing for overhanging punctuation. */
+function sameRightEdge(a: Line, b: Line): boolean {
+  const d = right(a) - right(b);
+  const o = overhang(a) - overhang(b);
+  return d < 1.5 + Math.max(0, o) && -d < 1.5 + Math.max(0, -o);
+}
+/** That edge: a line without overhang marks it. */
+const edgeOf = (a: Line, b: Line) => (overhang(a) && !overhang(b) ? right(b) : overhang(b) && !overhang(a) ? right(a) : Math.min(right(a), right(b)));
 const right = (l: Line) => {
   const t = trimmed(l);
   return t[t.length - 1]?.x1 ?? l.bbox[2];
@@ -96,6 +113,28 @@ function firstWordWidth(line: Line): number {
   return end - t[0]!.x0;
 }
 
+/** The box around characters' ink (blank ones left out). */
+function inkBox(chars: StyledChar[]): [number, number, number, number] {
+  const ink = chars.filter((c) => c.math || c.c.trim());
+  const all = ink.length > 0 ? ink : chars;
+  return [Math.min(...all.map((c) => c.x0)), Math.min(...all.map((c) => c.y0)), Math.max(...all.map((c) => c.x1)), Math.max(...all.map((c) => c.y1))];
+}
+
+/**
+ * Where a ragged paragraph's lines wrapped: at or past its widest line, and short of every point
+ * where the next line's first word would have fitted. Null when the lines don't bear that out
+ * (hyphenated or forced breaks).
+ */
+function wrapEdge(lines: Line[]): { lower: number; upper: number } | null {
+  const lower = Math.max(...lines.map(right));
+  let upper = Infinity;
+  for (let i = 0; i + 1 < lines.length; i++) {
+    const a = lines[i]!;
+    upper = Math.min(upper, right(a) + 0.28 * a.size + firstWordWidth(lines[i + 1]!));
+  }
+  return upper > lower + 0.5 && Number.isFinite(upper) ? { lower, upper } : null;
+}
+
 function detectMarker(line: Line): ListMarker | null {
   const t = trimmed(line);
   if (t.length < 2) return null;
@@ -105,9 +144,10 @@ function detectMarker(line: Line): ListMarker | null {
   while (i < t.length && t[i]!.c.trim() && word.length < 8) {
     word += t[i]!.c;
     i++;
-    if (isBulletChar(word)) break;
+    if (isBulletChar(word) || isSymbolBullet(word)) break;
   }
-  if (!MARKER_RE.test(word)) return null;
+  const symbol = isSymbolBullet(word);
+  if (!symbol && !MARKER_RE.test(word)) return null;
   // Skip spaces to the text.
   let j = i;
   while (j < t.length && !t[j]!.c.trim()) j++;
@@ -118,7 +158,7 @@ function detectMarker(line: Line): ListMarker | null {
   // Plain hyphens and letters need a clear gap to count as markers ("a) " vs "a word").
   if (/^[-o*+]$/.test(word) && gap < size * 0.4) return null;
   if (/^[a-zA-Z][.)]$/.test(word) && !/^[a-hA-H][.)]$|^[ivxIVX][.)]$/.test(word)) return null;
-  const bullet = isBulletChar(word) || /^[-–—*+o]$/.test(word);
+  const bullet = symbol || isBulletChar(word) || /^[-–—*+o]$/.test(word);
   if (!bullet && gap < size * 0.45) return null;
   return { kind: bullet ? "bullet" : "enum", text: word, markerX: t[0]!.x0, textX: t[j]!.x0, char: t[0]! };
 }
@@ -139,6 +179,20 @@ export function groupParagraphs(rows: Line[], container: Container, docRatio: nu
   }
   // Local spacing, but never looser than the document's: a column of widely spaced cells is not one paragraph.
   const typicalPitch = Math.min(pitches.length ? median(pitches) : docRatio, docRatio * 1.15);
+  // Edges of justified blocks narrower than the container (an indented abstract or quotation):
+  // consecutive long lines sharing both edges. A line reaching such an edge is full there.
+  const blocks: { left: number; right: number }[] = [];
+  for (let i = 1; i < rows.length; i++) {
+    const a = rows[i - 1]!;
+    const b = rows[i]!;
+    const long = (l: Line) => right(l) - left(l) > 0.4 * (container.x1 - container.x0);
+    if (long(a) && long(b) && Math.abs(left(a) - left(b)) < 1.5 && sameRightEdge(a, b)) blocks.push({ left: left(b), right: edgeOf(a, b) });
+  }
+
+  // Text wrapped in a frame narrower than its container (a slide's text box in a column) wraps at
+  // about its widest line: trust that edge when several lines reach it.
+  const textRight = rows.length > 0 ? Math.max(...rows.map(right)) : container.x1;
+  const wrapsAtText = rows.filter((r) => right(r) > textRight - 0.15 * (textRight - container.x0)).length >= 3;
 
   for (const row of rows) {
     if (cur.length === 0) {
@@ -160,13 +214,15 @@ export function groupParagraphs(rows: Line[], container: Container, docRatio: nu
       // Where the room is depends on how the lines are aligned.
       const spaceW = 0.28 * prev.size;
       const sameLeft = Math.abs(left(prev) - left(row)) < 1.5;
-      const sameRight = Math.abs(right(prev) - right(row)) < 1.5;
+      const sameRight = sameRightEdge(prev, row);
       const sameCenter = Math.abs(left(prev) + right(prev) - left(row) - right(row)) < 4;
-      let room = container.x1 - right(prev);
+      let room = (wrapsAtText ? Math.min(container.x1, textRight + spaceW) : container.x1) - right(prev);
       // Right-aligned blocks have room on the left; a full-width line under an indented one is
       // just a justified paragraph with a first-line indent.
       const fullWidth = left(row) - container.x0 < 1.5 && right(row) > container.x1 - 3;
-      if (!sameLeft && sameRight && !fullWidth) room = left(prev) - container.x0;
+      const block = blocks.find((b) => Math.abs(b.left - left(row)) < 1.5 && right(prev) - b.right < 1.5 + overhang(prev) && b.right - right(prev) < 1.5);
+      if (block) room = Math.max(0, block.right - right(prev));
+      else if (!sameLeft && sameRight && !fullWidth) room = left(prev) - container.x0;
       else if (!sameLeft && !sameRight && sameCenter) room = container.x1 - container.x0 - (right(prev) - left(prev));
       if (room > firstWordWidth(row) + spaceW + 1) brk = true;
       // An indented line after a full line starts a new paragraph (first-line indent style),
@@ -174,7 +230,10 @@ export function groupParagraphs(rows: Line[], container: Container, docRatio: nu
       const indent = left(row) - left(prev);
       if (!brk && indent > 0.8 * size) {
         const first = cur[0]!;
-        const hanging = cur.length === 1 && left(row) > left(first) && detectMarker(first) === null && room <= firstWordWidth(row) + spaceW + 1;
+        // A list item's wrapped lines sit right of its marker.
+        const marker = cur.length === 1 ? detectMarker(first) : null;
+        const hanging =
+          cur.length === 1 && left(row) > left(first) && (marker === null || left(row) > marker.markerX + 0.6 * size) && room <= firstWordWidth(row) + spaceW + 1;
         if (!hanging && !(cur.length >= 2 && Math.abs(left(row) - left(cur[1]!)) < 1)) brk = true;
       }
       // A list item's continuation lines align with its text; a line back at the marker ends a
@@ -211,13 +270,15 @@ function detectAlign(lines: Line[], c: Container): Align {
   const body = rights.slice(0, -1);
   const lastRight = rights[rights.length - 1]!;
   const restAligned = spread(lefts.slice(1)) < 1.5;
+  // Every pair of lines ends at one edge (rights within 1.5pt, or punctuation overhanging it).
+  const aligned = (ls: Line[]) => ls.every((a, i) => ls.every((b, j) => j <= i || sameRightEdge(a, b)));
   const indentFirst = lefts[0]! >= lefts[1]! - 1;
-  if (spread(body) < 1.5 && lastRight <= Math.max(...body) + 1 && restAligned && indentFirst) {
+  if (aligned(lines.slice(0, -1)) && lastRight <= Math.max(...body) + 1 + overhang(lines[lines.length - 1]!) && restAligned && indentFirst) {
     // Full-width lines whose rights line up: justified (a lone two-line case counts too).
     if (lines.length > 2 || right(lines[0]!) - left(lines[0]!) > width * 0.6) return "both";
   }
   if (spread(centers) < 2.5 && spread(lefts) > 3) return "center";
-  if (spread(rights) < 1.5 && spread(lefts) > 3) return "right";
+  if (aligned(lines) && spread(lefts) > 3) return "right";
   return "left";
 }
 
@@ -250,6 +311,8 @@ export interface BuiltParagraph {
   /** Word layout: top of the first line box and bottom of the last. */
   top: number;
   bottom: number;
+  /** Top of the first line's text when maths above it raised `top` (Word grows that line; slides don't). */
+  textTop?: number;
   /** A display equation's number, set at the right margin: (1), (2.3)... */
   equationNumber?: Inline[];
 }
@@ -398,6 +461,12 @@ export function buildParagraph(lines: Line[], c: Container, cursor: number, ctx:
     if (align === "both") p.indentRight = Math.max(0, c.x1 - maxRight - 0.5);
     else if (lines.length > 1 && maxRight < c.x1 - 2.5 * first.size) p.indentRight = Math.max(0, c.x1 - maxRight - 3);
   }
+  // Ragged lines (and list items) wrapped at an edge between their widest line and the nearest
+  // point where a next line's first word would have fitted: its middle is safest for any renderer.
+  if (align === "left" && lines.length > 1) {
+    const edge = wrapEdge(lines);
+    if (edge) p.indentRight = Math.max(0, c.x1 - (edge.lower + edge.upper) / 2);
+  }
   if (p.indentLeft < 0) p.indentLeft = 0;
 
   // Vertical placement. Maths taller than a line makes Word grow that line ("at least" spacing).
@@ -437,9 +506,13 @@ export function buildParagraph(lines: Line[], c: Container, cursor: number, ctx:
   const spacing = new Map<StyledChar, number>();
   const fitLines: StyledChar[][] = [];
   const softHyphenAfter: boolean[] = [];
+  const spaceAfter: boolean[] = [];
+  /** Index in `inlines` where each line's runs start. */
+  const lineStart: number[] = [];
   let anyRtl = false;
   let pendingLeader: TabStop["leader"] = "none";
   lines.forEach((line, li) => {
+    lineStart.push(inlines.length);
     let chars = trimmed(line);
     if (li === 0 && marker) {
       // Drop the marker; numbering or an explicit marker run is added below.
@@ -453,6 +526,7 @@ export function buildParagraph(lines: Line[], c: Container, cursor: number, ctx:
     const segs = rtl ? [logicalOrder(chars)] : segments(chars);
     fitLines.push(chars);
     softHyphenAfter.push(false);
+    spaceAfter.push(false);
     const opts: RunOptions = { ...ctx.run, baseline: line.baseline, justified: align === "both", naturalSpace, spacingOut: spacing };
     segs.forEach((seg, si) => {
       if (si > 0) {
@@ -471,7 +545,7 @@ export function buildParagraph(lines: Line[], c: Container, cursor: number, ctx:
       for (const piece of mathPieces(seg, line.baseline)) {
         if (piece.math) {
           const lead = piece.chars.find((ch) => ch.c.trim() && !ch.math) ?? piece.chars[0]!;
-          inlines.push({ type: "math", nodes: mathFromChars(piece.chars, line.baseline), display: false, size: line.size, color: lead.color });
+          inlines.push({ type: "math", nodes: mathFromChars(piece.chars, line.baseline), display: false, size: line.size, color: lead.color, box: inkBox(piece.chars) });
         } else inlines.push(...charsToInlines(piece.chars, opts));
       }
     });
@@ -481,7 +555,11 @@ export function buildParagraph(lines: Line[], c: Container, cursor: number, ctx:
       const nextFirst = trimmed(lines[li + 1]!)[0];
       if (!last || !nextFirst) return;
       const tail = inlines[inlines.length - 1];
-      if (last.c === "-" && /\p{Ll}/u.test(nextFirst.c) && tail && tail.type === "text" && tail.text.endsWith("-")) {
+      // A hyphen before a lowercase word is hyphenation, unless that word goes on with a hyphen of
+      // its own: "English-" + "to-German" is one compound.
+      const nextWord = lineText(lines[li + 1]!).trimStart().split(/\s/)[0]!;
+      const compound = /\p{L}-\p{L}/u.test(nextWord);
+      if (last.c === "-" && /\p{Ll}/u.test(nextFirst.c) && !compound && tail && tail.type === "text" && tail.text.endsWith("-")) {
         tail.text = tail.text.slice(0, -1);
         inlines.push({ type: "softHyphen", style: tail.style });
         softHyphenAfter[li] = true;
@@ -491,16 +569,10 @@ export function buildParagraph(lines: Line[], c: Container, cursor: number, ctx:
         style.charSpacing = 0;
         style.position = 0;
         inlines.push({ type: "text", text: " ", style });
+        spaceAfter[li] = true;
       }
     }
   });
-  p.inlines = mergeTextRuns(inlines);
-  p.tabs = tabs;
-  if (marker) {
-    p.tabs = p.tabs.filter((t) => Math.abs(t.pos - (marker.textX - c.x0)) > 0.5);
-    p.tabs.unshift({ pos: marker.textX - c.x0, align: "left", leader: "none" });
-  }
-
   // Make Word's greedy wrapping break lines where the PDF does.
   if (tabs.length === 0 && !anyRtl) {
     const full = c.x1 - c.x0 - p.indentLeft - p.indentRight;
@@ -511,6 +583,9 @@ export function buildParagraph(lines: Line[], c: Container, cursor: number, ctx:
       restWidth: full,
       metrics: ctx.run.metrics,
       softHyphenAfter,
+      spaceAfter,
+      justified: align === "both" && ctx.squeeze !== false,
+      naturalSpace,
     });
     if (fit) {
       if (fit.widen !== 0) {
@@ -520,8 +595,16 @@ export function buildParagraph(lines: Line[], c: Container, cursor: number, ctx:
         } else if (align === "right") p.indentLeft -= fit.widen;
         else p.indentRight -= fit.widen;
       }
-      if (fit.spacing !== 0) addSpacing(p.inlines, fit.spacing);
+      fit.spacing.forEach((d, li) => {
+        if (d !== 0) addSpacing(inlines.slice(lineStart[li], lineStart[li + 1] ?? inlines.length), d);
+      });
     }
+  }
+  p.inlines = mergeTextRuns(inlines);
+  p.tabs = tabs;
+  if (marker) {
+    p.tabs = p.tabs.filter((t) => Math.abs(t.pos - (marker.textX - c.x0)) > 0.5);
+    p.tabs.unshift({ pos: marker.textX - c.x0, align: "left", leader: "none" });
   }
 
   if (anyRtl && isRtlText(lines.flatMap(trimmed))) {
@@ -550,7 +633,7 @@ export function buildParagraph(lines: Line[], c: Container, cursor: number, ctx:
     firstLine: first,
     lastLine: lines[lines.length - 1]!,
   });
-  return { paragraph: p, top: wordTop, bottom };
+  return { paragraph: p, top: wordTop, bottom, textTop: hasMath ? boxTop(first, lh) : undefined };
 }
 
 /** Joins adjacent text runs with identical style. */
@@ -574,7 +657,7 @@ function buildDisplayMath(line: Line, c: Container, cursor: number, ctx: FlowCon
   const eq = equationNumber(chars, c);
   if (eq) chars = eq.body;
   const lead = chars.find((ch) => ch.c.trim() && !ch.math) ?? chars[0]!;
-  p.inlines = [{ type: "math", nodes: mathFromChars(chars, line.baseline), display: true, size: line.size, color: lead.color }];
+  p.inlines = [{ type: "math", nodes: mathFromChars(chars, line.baseline), display: true, size: line.size, color: lead.color, box: inkBox(chars) }];
   p.align = "center";
   p.line = { rule: "auto", value: 1 };
   const top = Math.min(line.bbox[1], ...chars.map((ch) => (ch.math ? ch.y0 : ch.oy - 0.75 * ch.size)));

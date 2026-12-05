@@ -1154,25 +1154,7 @@ label.setting-label {
   color: var(--danger);
 }
 
-/* ---------- Download card ----------
-   A tall card anchored to the left of the Download button. */
-
-.download-card {
-  position: fixed;
-  z-index: 30;
-  gap: 12px;
-  box-shadow: var(--shadow-popover);
-}
-
-.download-fields {
-  min-width: 0;
-  margin: 0;
-  padding: 0;
-  border: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
+/* ---------- Settings rows and footer (the export modal's) ---------- */
 
 .download-row {
   min-height: var(--control-height);
@@ -1187,13 +1169,6 @@ label.setting-label {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-.download-fields:disabled .segmented-option,
-.download-fields:disabled .switch,
-.download-fields:disabled label.setting-label {
-  opacity: 0.45;
-  cursor: not-allowed;
 }
 
 .download-footer {
@@ -1220,6 +1195,148 @@ label.setting-label {
 
 .download-submit {
   padding: 0 14px;
+}
+
+/* ---------- Export modal ----------
+   Centred and always the same size: a row of five small format cards (the large card's width),
+   then one wide panel whose content changes with the format but whose size never does. In the
+   panel, the format's own choice as small cards with a note beside them, and its settings in a
+   fixed 2 x 2 grid of rows. */
+
+.export-modal {
+  /* The large card's width, the padding and the 1px border. */
+  width: calc(var(--card-lg-w) + 50px);
+  max-width: 100%;
+  max-height: 100%;
+  overflow-y: auto;
+  background-color: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 24px;
+  box-shadow: var(--shadow-modal);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.export-title {
+  margin: 0;
+  font-family: var(--font-heading);
+  font-size: var(--text-lg);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.export-fields {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--card-gap);
+}
+
+/* A small card that is a radio option: icon over one word. */
+.export-tile {
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.export-tile:hover {
+  background-color: var(--surface-hover);
+}
+
+.export-tile:has(input:checked) {
+  border-color: var(--accent);
+}
+
+.export-tile:has(input:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.export-tile-icon {
+  width: 28px;
+  height: 28px;
+  color: var(--text-muted);
+}
+
+.export-tile-icon svg {
+  stroke-width: 1.75;
+}
+
+.export-tile:has(input:checked) .export-tile-icon {
+  color: var(--accent);
+}
+
+.export-tile-label {
+  font-size: var(--text-sm);
+  color: var(--text);
+}
+
+/* The format's panel: a well, so its small cards stand on it. */
+.export-panel {
+  padding: 12px;
+  background-color: var(--bg);
+  gap: var(--card-gap);
+}
+
+/* Cards, then the note for the selected one on a single line under them, in the same place on
+   every tab. */
+.export-choice {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.export-cards {
+  flex-wrap: nowrap;
+}
+
+.export-note {
+  margin: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+/* Rows fill the 2 x 2 grid in a fixed order (Pages first), so there are never holes. Labels
+   share one width and each control follows its label. */
+.export-settings {
+  margin-top: auto;
+  display: grid;
+  /* minmax(0, ...) so a wide control can't widen its column and shift the other one. */
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-rows: repeat(2, var(--control-height));
+  gap: 8px 24px;
+}
+
+.export-settings .setting-label {
+  flex: 0 0 96px;
+}
+
+/* Slightly tighter segments, so four options ("70 … Lossless") fit beside a label. */
+.export-settings .segmented-option {
+  padding: 0 8px;
+}
+
+.export-settings .range-input {
+  width: 72px;
+  flex: 0 0 auto;
+}
+
+.export-fields:disabled .export-tile,
+.export-fields:disabled .segmented-option,
+.export-fields:disabled .switch,
+.export-fields:disabled label.setting-label {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .tool-button-active {

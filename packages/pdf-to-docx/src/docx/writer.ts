@@ -1,6 +1,7 @@
 import { strToU8, zipSync, type Zippable } from "fflate";
 import type { ListDef, ParagraphStyleDef, WordDocument } from "../doc.ts";
 import { blocksXml, rPrXml, sectPrXml, tinyParagraph, type Defaults } from "./body.ts";
+import { FONT_TABLE_TYPE, fontParts, OBFUSCATED_FONT_TYPE } from "./fonts.ts";
 import { IdSource, MediaStore, PartContext } from "./parts.ts";
 import { BODY_NAMESPACES, esc, fontHalfPt, NS, REL, twips, XML_HEADER } from "./xml.ts";
 
@@ -87,11 +88,14 @@ function numberingXml(lists: ListDef[]): string {
   return XML_HEADER + `<w:numbering xmlns:w="${NS.w}">${abstracts}${nums}</w:numbering>`;
 }
 
-function settingsXml(footnotes: boolean): string {
+function settingsXml(footnotes: boolean, embeddedFonts: boolean): string {
   return (
     XML_HEADER +
     `<w:settings xmlns:w="${NS.w}" xmlns:m="${NS.m}">` +
-    '<w:zoom w:percent="100"/><w:defaultTabStop w:val="720"/>' +
+    '<w:zoom w:percent="100"/>' +
+    // Keep the embedded fonts when Word saves the document again.
+    (embeddedFonts ? "<w:embedTrueTypeFonts/><w:saveSubsetFonts/>" : "") +
+    '<w:defaultTabStop w:val="720"/>' +
     '<w:characterSpacingControl w:val="doNotCompress"/>' +
     (footnotes ? '<w:footnotePr><w:footnote w:id="-1"/><w:footnote w:id="0"/></w:footnotePr>' : "") +
     '<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/>' +
@@ -165,7 +169,15 @@ export function writeDocx(doc: WordDocument): Uint8Array {
 
   files["word/styles.xml"] = strToU8(stylesXml(doc.styles, d));
   overrides.push(["/word/styles.xml", CT.styles]);
-  files["word/settings.xml"] = strToU8(settingsXml(doc.footnotes.length > 0));
+  const fonts = fontParts(doc.fonts);
+  files["word/settings.xml"] = strToU8(settingsXml(doc.footnotes.length > 0, fonts !== null));
+  if (fonts) {
+    main.rel(REL.fontTable, "fontTable.xml");
+    files["word/fontTable.xml"] = strToU8(fonts.table);
+    files["word/_rels/fontTable.xml.rels"] = strToU8(fonts.rels);
+    for (const [path, data] of fonts.files) files[`word/${path}`] = [data, { level: 6 }];
+    overrides.push(["/word/fontTable.xml", FONT_TABLE_TYPE]);
+  }
   if (doc.footnotes.length > 0) {
     const ctx = new PartContext(media, ids);
     const sep = (type: string, id: number, el: string) =>
@@ -205,6 +217,7 @@ export function writeDocx(doc: WordDocument): Uint8Array {
       '<Default Extension="xml" ContentType="application/xml"/>' +
       '<Default Extension="png" ContentType="image/png"/>' +
       '<Default Extension="jpeg" ContentType="image/jpeg"/>' +
+      (fonts ? `<Default Extension="odttf" ContentType="${OBFUSCATED_FONT_TYPE}"/>` : "") +
       overrides.map(([part, type]) => `<Override PartName="${part}" ContentType="${type}"/>`).join("") +
       "</Types>",
   );

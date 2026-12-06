@@ -267,6 +267,10 @@ export function analyseDocument(mupdf: MuPdf, src: PdfSource, indices: number[],
     });
     options.onProgress?.(indices.length + pi + 1, indices.length * 2);
   });
+  // Footnotes: Word numbers them when the PDF did 1, 2, 3...; otherwise the marks are kept. Decided
+  // before any text is laid out, so references and notes agree.
+  const allNotes = analyses.flatMap((a) => a.notes);
+  if (allNotes.every((n, i) => n.mark === String(i + 1))) for (const n of allNotes) n.refChars[0]!.footnote!.mark = null;
 
   return { meta, pageCount, analyses, header, footer, bodySize, bodyFont, bodyColor, lineRatio, runCtx, flowCtx, paraMeta, anchorName };
 }
@@ -554,16 +558,12 @@ export function layoutDocument(mupdf: MuPdf, src: PdfSource, indices: number[], 
   };
   for (const o of outPages) visitPage(o.blocks, indices[o.pi]!);
 
-  // Footnotes: Word numbers them when the PDF did 1, 2, 3...; otherwise the marks are kept.
-  const allNotes = analyses.flatMap((a) => a.notes);
-  const auto = allNotes.every((n, i) => n.mark === String(i + 1));
   const footnotes: Footnote[] = [];
   analyses.forEach((a) => {
     const m = margins.get(sizeKey(a.page))!;
     const c = { x0: m.left, x1: a.page.width - m.right };
     for (const n of a.notes) {
       const ref = n.refChars[0]!.footnote!;
-      if (auto) ref.mark = null;
       const markSet = new Set(n.markChars);
       const lines = n.lines.map((l, i) => (i === 0 ? { ...l, chars: l.chars.filter((ch) => !markSet.has(ch)) } : l));
       const items: FlowItem[] = lines.map((line) => ({ kind: "line", line, bbox: line.bbox }));

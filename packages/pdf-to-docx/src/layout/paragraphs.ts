@@ -606,13 +606,21 @@ export function buildParagraph(lines: Line[], c: Container, cursor: number, ctx:
     if (align === "both") p.indentRight = Math.max(0, c.x1 - maxRight - 0.5);
     else if (lines.length > 1 && maxRight < c.x1 - 2.5 * first.size) p.indentRight = Math.max(0, c.x1 - maxRight - 3);
   }
+  // On slides, equations become pictures over blanks (spaces widened by letter spacing), which
+  // renderers size less exactly than text: such paragraphs get a frame with room to spare
+  // (slides/build.ts) instead of one fitted to hold either way.
+  const fitSlide = ctx.squeeze === false && !lines.some((l) => l.chars.some((ch) => ch.math));
   // Ragged lines (and list items) wrapped at an edge between their widest line and the nearest
   // point where a next line's first word would have fitted: its middle is safest for any renderer.
   if (align === "left" && lines.length > 1) {
     const edge = wrapEdge(lines);
     if (edge) {
-      p.indentRight = Math.max(0, c.x1 - (edge.lower + edge.upper) / 2);
-      p.wrapRoom = (edge.upper - edge.lower) / 2;
+      // A slide's fitted frame may end a little past its container (the text's own box), as far
+      // as the room slides used to get; a page's text stays in its column. (A justified first line
+      // makes the window look wider than it is: its words take less room unstretched.)
+      const right = c.x1 - (edge.lower + edge.upper) / 2;
+      p.indentRight = fitSlide ? Math.max(right, -0.006 * (c.x1 - c.x0)) : Math.max(0, right);
+      if (fitSlide) p.wrapRoom = (edge.upper - edge.lower) / 2;
     }
   }
   if (p.indentLeft < 0) p.indentLeft = 0;
@@ -730,8 +738,9 @@ export function buildParagraph(lines: Line[], c: Container, cursor: number, ctx:
       firstWidth: marker ? full : full - p.firstLine,
       restWidth: full,
       // Slides (no squeezing): PowerPoint and Impress set some fonts up to 0.6% wider or narrower
-      // than their advances. Ragged frames get room; justified lines must break the same either way.
-      slack: align === "both" && ctx.squeeze === false ? 0.006 : 0,
+      // than their advances (Impress sets Arial at 28 pt 0.24% narrower). Lines must break the
+      // same either way.
+      slack: ctx.squeeze === false && (align === "both" || fitSlide) ? 0.006 : 0,
       metrics: ctx.run.metrics,
       softHyphenAfter,
       spaceAfter,
@@ -739,6 +748,8 @@ export function buildParagraph(lines: Line[], c: Container, cursor: number, ctx:
       naturalSpace,
     });
     if (fit) {
+      // Its width already holds for the renderers' spread: a slide frame needs no extra room.
+      if (fitSlide) p.wrapRoom = 0;
       if (fit.widen !== 0) {
         if (align === "center") {
           p.indentLeft -= fit.widen / 2;

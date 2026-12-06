@@ -20,6 +20,8 @@ export interface MappedFont {
   symbol: boolean;
   /** The PDF's own font, embedded in the DOCX, when the text uses it. */
   embedded: EmbeddedFace | null;
+  /** The family is a different design from the PDF's font (Times New Roman for Nimbus Roman). */
+  substitute: boolean;
   /**
    * Word's space width at size 1 for an Office font: where the PDF used the same font, its other
    * advances are the PDF's, but its spaces may be stretched by justification or word spacing.
@@ -131,7 +133,7 @@ export function mapFont(info: FontInfo): MappedFont {
       face.fallback = { family: rule.family, generic };
     }
     m = face
-      ? { family: face.family, bold: face.bold, italic: face.italic, metrics: null, descent: face.descent, symbol: false, embedded: face, space: null }
+      ? { family: face.family, bold: face.bold, italic: face.italic, metrics: null, descent: face.descent, symbol: false, embedded: face, substitute: false, space: null }
       : {
           family: rule.family,
           bold: info.bold,
@@ -140,6 +142,7 @@ export function mapFont(info: FontInfo): MappedFont {
           descent: rule.descent ?? DEFAULT_DESCENT,
           symbol: rule.symbol ?? false,
           embedded: null,
+          substitute: rule.substitute,
           space: rule.space ?? null,
         };
     mapCache.set(info, m);

@@ -234,8 +234,10 @@ export interface PlacedParagraph {
 /**
  * Paragraphs found as `layoutFlow` finds them (columns, rows, lists), but each with its own column
  * and position on the page instead of a place in a flow. For positioned layouts such as slides.
+ * The page's tables, placed separately, still shape the columns: text beside a boxed aside is a
+ * column of its own, not part of the full-width text below it.
  */
-export function placedParagraphs(lines: Line[], c: Container, ctx: FlowContext): PlacedParagraph[] {
+export function placedParagraphs(lines: Line[], c: Container, ctx: FlowContext, tables: TableRegion[] = []): PlacedParagraph[] {
   const out: PlacedParagraph[] = [];
   const visit = (items: FlowItem[], cc: Container, rowBaselines: number[]) => {
     const units: Unit[] = [];
@@ -262,7 +264,7 @@ export function placedParagraphs(lines: Line[], c: Container, ctx: FlowContext):
     }
   };
   visit(
-    lines.map((line) => ({ kind: "line" as const, line, bbox: line.bbox })),
+    [...lines.map((line) => ({ kind: "line" as const, line, bbox: line.bbox })), ...tables.map((table) => ({ kind: "table" as const, table, bbox: table.bbox }))],
     c,
     ctx.rowBaselines ?? [],
   );

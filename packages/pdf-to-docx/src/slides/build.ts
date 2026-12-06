@@ -237,7 +237,7 @@ export function buildSlideDeck(mupdf: MuPdf, src: PdfSource, indices: number[], 
     const lines = [...a.lines, ...a.hf];
     if (lines.length > 0) {
       const c = { x0: Math.min(...lines.map((l) => l.bbox[0])), x1: Math.max(...lines.map((l) => l.bbox[2])) };
-      for (const pp of placedParagraphs(lines, c, A.flowCtx)) {
+      for (const pp of placedParagraphs(lines, c, A.flowCtx, a.tables)) {
         const { paragraph, pictures } = equationPictures(pp.paragraph, src, d, page);
         // Text frames don't grow lines for the maths (now pictures): the text starts at its own top.
         const top = pictures.length > 0 && pp.textTop !== undefined ? pp.textTop : pp.top;

@@ -80,7 +80,7 @@ A run is `{ text }` plus only what differs from `defaults`: `font`, `size`, `bol
 Word, PowerPoint, Chrome, InDesign and LibreOffice usually export tagged PDFs; LaTeX and scanners usually don't. Where tags exist, they replace guesses:
 
 - Headings: when the PDF tags any heading, exactly the tagged ones are headings, at their tagged levels (Title on top).
-- Paragraphs: lines of two different block elements are never joined, and inside one element a line starting with a number or amount doesn't start a new paragraph. Text of two elements on one baseline (two table cells) stays apart. PowerPoint tags each line broken by hand as an element of its own, so those lines become paragraphs of one line each, set at the original line pitch.
+- Paragraphs: lines of two different block elements are never joined, and inside one element a line starting with a number or amount doesn't start a new paragraph. Text of two elements on one baseline (two table cells) stays apart, and the words of one element on a baseline stay one line however loosely they are justified. PowerPoint tags each line broken by hand as an element of its own, so those lines become paragraphs of one line each, set at the original line pitch.
 - Lists: a tagged label is a list marker however close it sits to its text, and a list item's further paragraphs don't end the list.
 - Tables: Table, TR and TD/TH make a table even without any rules; TH marks the header row.
 - Figures: text tagged inside a Figure (its labels, captions aside) goes into the drawing, and text tagged outside any figure is never pulled into one.
@@ -103,6 +103,7 @@ Text the tags leave out (artifacts) and pages without tags fall back to the layo
 - PowerPoint sets exact line spacing in whole points (14.5 pt lines come out 15 pt apart). Where rounding up would run a long paragraph into the text below it, the PPTX uses the whole point below, so such a paragraph ends slightly higher than in the PDF.
 - PPTX embeds the PDF's fonts as Embedded OpenType (`ppt/fonts/*.fntdata`), the form PowerPoint saves; LibreOffice reads them from 25.8. This hasn't been tested in PowerPoint itself here. ODP embeds them as TrueType. Fonts the PDF only names (not embedded) depend on what the reader has installed, in every format.
 - LibreOffice chooses left and right pages by physical page, so an ODT whose numbering starts on an even page has its even and odd headers swapped to match; a reader that goes by page number would show them the other way round.
+- Text wrapped around a floated picture isn't set with Word's square wrapping: the lines beside the picture become a paragraph of their own, indented clear of it, and the text below it another. On slides, boxed asides likewise split the text beside them from the text below.
 - Bullets the PDF draws as shapes become font bullets at the text's size, which can look smaller than the original.
 - Markdown and plain text have no layout: borderless tables of running text (columns, including columns cut by a page break) are read cell by cell as paragraphs, a paragraph cut by a column end is joined back up, and page headers and footers are left out.
 

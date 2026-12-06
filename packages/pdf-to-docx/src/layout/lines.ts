@@ -89,11 +89,22 @@ const isHorizontal = (f: Fragment) => Math.abs(f.dir[0] - 1) < 0.02 && Math.abs(
  * together (or a list marker followed by its text) become one line.
  */
 export function buildLines(fragments: Fragment[]): { lines: Line[]; rotated: Fragment[] } {
-  const horizontal = fragments.filter(isHorizontal).filter((f) => !f.invisible || true);
+  const horizontal = fragments.filter(isHorizontal);
   const rotated = fragments.filter((f) => !isHorizontal(f));
   const sorted = [...horizontal].sort((a, b) => a.baseline - b.baseline || a.bbox[0] - b.bbox[0]);
   const used = new Set<Fragment>();
   const lines: Line[] = [];
+  // Fragment ids follow the PDF's text order: `b` continues `a`'s line when no text of another
+  // line comes between them (the end of a paragraph at the top of the next column doesn't).
+  const byId = new Map(horizontal.map((f) => [f.id, f]));
+  const continues = (a: Fragment, b: Fragment) => {
+    if (b.id <= a.id) return false;
+    for (let id = a.id + 1; id < b.id; id++) {
+      const f = byId.get(id);
+      if (f && Math.abs(f.baseline - a.baseline) > Math.max(1, 0.25 * f.size)) return false;
+    }
+    return true;
+  };
   for (const f of sorted) {
     if (used.has(f)) continue;
     used.add(f);
@@ -114,9 +125,9 @@ export function buildLines(fragments: Fragment[]): { lines: Line[]; rotated: Fra
       const ta = fragTag(last);
       const tb = fragTag(next);
       if (ta?.block && tb?.block && ta.id !== tb.id && !ta.label) break;
-      // Words of one block element on one baseline are one line however loosely justified (wide
-      // gaps inside it become tabs later).
-      const sameBlock = !!ta?.block && ta.id === tb?.id;
+      // Words of one block element on one baseline, in text order, are one line however loosely
+      // justified (wide gaps inside it become tabs later).
+      const sameBlock = !!ta?.block && ta.id === tb?.id && continues(last, next);
       const gap = next.bbox[0] - last.bbox[2];
       const size = Math.max(next.size, last.size);
       const markerJoin = group.length === 1 && MARKER_RE.test(fragText(last)) && gap < 5 * size;

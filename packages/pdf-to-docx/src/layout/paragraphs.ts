@@ -315,13 +315,16 @@ export function groupParagraphs(rows: Line[], container: Container, docRatio: nu
       const sameRight = sameRightEdge(prev, row);
       const sameCenter = Math.abs(left(prev) + right(prev) - left(row) - right(row)) < 4;
       let room = (wrapsAtText ? Math.min(container.x1, textRight + spaceW) : container.x1) - right(prev);
-      // Right-aligned blocks have room on the left; a full-width line under an indented one is
-      // just a justified paragraph with a first-line indent.
-      const fullWidth = left(row) - container.x0 < 1.5 && right(row) > container.x1 - 3;
+      // Right-aligned blocks have room on the left; a full-width line under one indented as far as
+      // a paragraph's first line is just a justified paragraph with a first-line indent.
+      const fullWidth = left(row) - container.x0 < 1.5 && right(row) > container.x1 - 3 && left(prev) - container.x0 <= 4 * size;
       const block = blocks.find((b) => Math.abs(b.left - left(row)) < 1.5 && right(prev) - b.right < 1.5 + overhang(prev) && b.right - right(prev) < 1.5);
       if (block) room = Math.max(0, block.right - right(prev));
       else if (!sameLeft && sameRight && !fullWidth) room = left(prev) - container.x0;
       else if (!sameLeft && !sameRight && sameCenter) room = container.x1 - container.x0 - (right(prev) - left(prev));
+      // Both edges shared by lines well short of the column's widest (two right-aligned values of
+      // about one width): the room on either side counts.
+      else if (sameLeft && sameRight && !fullWidth && right(prev) - left(prev) < 0.9 * maxWidth) room = Math.max(room, left(prev) - container.x0);
       if (room > firstWordWidth(row) + spaceW + 1) brk = true;
       // An indented line after a full line starts a new paragraph (first-line indent style),
       // unless it continues a hanging indent established by this paragraph.
@@ -727,6 +730,17 @@ export function buildParagraph(lines: Line[], c: Container, cursor: number, ctx:
   }
 
   if (anyRtl && isRtlText(lines.flatMap(trimmed))) {
+    // One right-to-left line ending at the column's right edge starts there: it is aligned right,
+    // and its gap on the left is the ragged end, not an indent (a renderer that wraps it would
+    // otherwise send the last word to the left).
+    // (Its characters aren't in visual order: the edge is the rightmost one.)
+    const visualRight = Math.max(...trimmed(first).map((ch) => ch.x1));
+    if (lines.length === 1 && p.align === "left" && c.x1 - visualRight < Math.max(3, 0.01 * (c.x1 - c.x0))) {
+      p.align = "right";
+      p.indentRight = Math.max(0, c.x1 - visualRight);
+      p.indentLeft = 0;
+      p.firstLine = 0;
+    }
     // Start/end swap for right-to-left paragraphs.
     p.bidi = true;
     p.align = p.align === "left" ? "right" : p.align === "right" ? "left" : p.align;

@@ -44,6 +44,26 @@ function parseEnum(text: string, letterContext: boolean): ParsedMarker | null {
   return null;
 }
 
+/** A compound number such as "1.2.1" or "1.2.1.": the numbers of the levels above, then the item's. */
+function parseCompound(text: string): { parts: number[]; trail: string } | null {
+  const m = /^(\d{1,3}(?:\.\d{1,3})+)(\.?)$/.exec(text);
+  return m ? { parts: m[1]!.split(".").map(Number), trail: m[2]! } : null;
+}
+
+/**
+ * Level text for a compound number at `level`: an earlier part is live ("%1") when it is the
+ * current number of the decimal level it stands for, and literal text otherwise ("2.%1").
+ */
+function compoundText(c: { parts: number[]; trail: string }, level: number, def: ListDef | null, expected: (number | null)[]): string {
+  const n = c.parts.length;
+  const parts = c.parts.slice(0, -1).map((v, i) => {
+    const k = level - (n - 1) + i;
+    const live = k >= 0 && def?.levels[k]?.format === "decimal" && expected[k] === v + 1;
+    return live ? `%${k + 1}` : String(v);
+  });
+  return [...parts, `%${level + 1}`].join(".") + c.trail;
+}
+
 const DEFAULT_BULLETS = ["•", "◦", "▪"];
 
 /**
@@ -79,6 +99,15 @@ function convertGroup(group: Paragraph[], meta: Map<Paragraph, ParagraphMeta>, l
   if (levels.length > 9) return;
   const levelOf = (p: Paragraph) => levels.findIndex((ms) => ms.includes(meta.get(p)!.list!));
 
+  // "5.29  24.9" in a table is two numbers, not clause 5.29: a compound number must head words.
+  const wordsAfter = (p: Paragraph) => {
+    const i = p.inlines[2];
+    return i?.type === "text" && /^\s*[\p{L}"“‘(]/u.test(i.text);
+  };
+  const compounds = group.filter((p) => {
+    const m = meta.get(p)!.list!;
+    return m.kind !== "bullet" && parseCompound(m.text) && wordsAfter(p);
+  }).length;
   let def: ListDef | null = null;
   const expected: (number | null)[] = Array(9).fill(null);
   const formats: (string | null)[] = Array(9).fill(null);
@@ -90,9 +119,14 @@ function convertGroup(group: Paragraph[], meta: Map<Paragraph, ParagraphMeta>, l
     const style = styleOf(marker.char, m.firstLine.baseline, fallbackFont);
     let lvl: ListLevelDef;
     let value = 1;
+    // A lone "3.1" is a numbered heading or clause: its number stays text.
+    const compound = marker.kind === "bullet" || compounds < 2 || !wordsAfter(p) ? null : parseCompound(marker.text);
     if (marker.kind === "bullet") {
       const text = style.font === "Symbol" && SYMBOL_PUA[marker.text] ? SYMBOL_PUA[marker.text]! : marker.text;
       lvl = { format: "bullet", text, start: 1, indent: 0, hanging: 0, font: style.font, size: style.size, color: style.color, bold: style.bold };
+    } else if (compound) {
+      value = compound.parts[compound.parts.length - 1]!;
+      lvl = { format: "decimal", text: compoundText(compound, level, def, expected), start: value, indent: 0, hanging: 0, font: style.font, size: style.size, color: style.color, bold: style.bold };
     } else {
       // "i" after "h" is a letter; elsewhere i, v and x are roman numerals.
       const asLetter = parseEnum(marker.text, true);
@@ -102,7 +136,7 @@ function convertGroup(group: Paragraph[], meta: Map<Paragraph, ParagraphMeta>, l
       value = parsed.value;
       lvl = { format: parsed.format, text: parsed.pattern.replace("%1", `%${level + 1}`), start: value, indent: 0, hanging: 0, font: style.font, size: style.size, color: style.color, bold: style.bold };
     }
-    const key = `${lvl.format}|${lvl.text}|${lvl.font}`;
+    let key = `${lvl.format}|${lvl.text}|${lvl.font}`;
     // Start a new list when this level's kind changes or a number doesn't follow on.
     const continues =
       def !== null &&
@@ -114,6 +148,8 @@ function convertGroup(group: Paragraph[], meta: Map<Paragraph, ParagraphMeta>, l
       lists.push(def);
       expected.fill(null);
       formats.fill(null);
+      // A new list has no items above: a compound number's earlier parts become text.
+      if (compound) key = `${lvl.format}|${(lvl.text = compoundText(compound, level, def, expected))}|${lvl.font}`;
     }
     const d = def!;
     if (!d.levels[level]) d.levels[level] = lvl;

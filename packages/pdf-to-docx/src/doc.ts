@@ -103,6 +103,11 @@ export interface Paragraph {
   align: "left" | "center" | "right" | "both";
   indentLeft: number;
   indentRight: number;
+  /**
+   * Ragged lines: how far past the right indent the text could reach before the PDF's wrapping
+   * would change (the next line's first word fitting). Null when not known.
+   */
+  wrapRoom?: number | null;
   /** Positive: first-line indent. Negative: hanging indent. */
   firstLine: number;
   spaceBefore: number;

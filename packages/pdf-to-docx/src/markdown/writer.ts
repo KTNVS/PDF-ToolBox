@@ -1,6 +1,7 @@
 import type { Block, Cell, Drawing, ImageAsset, Inline, ListDef, Paragraph, RunStyle, Table, WordDocument } from "../doc.ts";
 import { proseColumns } from "../text/writer.ts";
 import { mathToLatex } from "./latex.ts";
+import { compound, listLabel } from "../slides/common.ts";
 
 export interface MarkdownOutput {
   /** The Markdown text. Images are referenced by relative paths that are keys of `files`. */
@@ -300,7 +301,11 @@ class MarkdownWriter {
     for (let k = level + 1; k < counts.length; k++) counts[k] = null;
     let marker = "-";
     let label = "";
-    if (lvl && lvl.format === "decimal") marker = `${value}${/\)\s*$/.test(lvl.text) && !/^\(/.test(lvl.text) ? ")" : "."}`;
+    if (lvl && compound(lvl)) {
+      // Markdown numbers one level at a time: "1.2.1" stays as text after a bullet.
+      const at = (j: number) => (j === level ? value : (counts![j] ?? def!.levels[j]?.start ?? 1));
+      label = `${escapeText(lvl.text.replace(/%(\d)/g, (_, d: string) => listLabel({ ...(def!.levels[Number(d) - 1] ?? lvl), text: "%1" }, at(Number(d) - 1))), false)} `;
+    } else if (lvl && lvl.format === "decimal") marker = `${value}${/\)\s*$/.test(lvl.text) && !/^\(/.test(lvl.text) ? ")" : "."}`;
     else if (lvl && lvl.format !== "bullet") {
       const v = lvl.format === "lowerLetter" ? letters(value) : lvl.format === "upperLetter" ? letters(value).toUpperCase() : lvl.format === "lowerRoman" ? roman(value) : roman(value).toUpperCase();
       label = `${escapeText(lvl.text.replace(/%\d/, v), false)} `;

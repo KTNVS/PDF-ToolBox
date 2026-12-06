@@ -219,14 +219,26 @@ export function analyseDocument(mupdf: MuPdf, src: PdfSource, indices: number[],
         .map((r) => ({ x0: r.from, x1: r.to, y: r.pos, sources: r.sources }));
       const mp = buildMath(lines, mathRules);
       lines = mp.lines;
-      if (mp.usedRules.size > 0) graphics = graphics.filter((g) => !(g.kind === "path" && mp.usedRules.has(g)));
+      const usedMath = new Set(mp.usedRules);
+      // Footnotes hold maths too (their lines left the flow before this pass).
+      for (const n of fn?.notes ?? []) {
+        const np = buildMath(
+          n.lines,
+          mathRules.filter((r) => !r.sources.some((s) => usedMath.has(s))),
+        );
+        n.lines = np.lines.sort((a, b) => a.baseline - b.baseline);
+        for (const s of np.usedRules) usedMath.add(s);
+      }
+      if (usedMath.size > 0) graphics = graphics.filter((g) => !(g.kind === "path" && usedMath.has(g)));
     }
     const bulletPaths = vectorBullets(lines, graphics);
     graphics = graphics.filter((g) => !(g.kind === "path" && bulletPaths.has(g)));
     graphics = mergeDotRuns(graphics);
     const cls = classify(graphics, pageRect);
-    const usedDeco = applyDecorations(lines, cls.rules, cls.boxes);
-    applyLinks(lines, page.links);
+    // Underlines, highlights and links in the running header and footer and in footnotes too.
+    const asideLines = [...hf, ...(fn?.notes.flatMap((n) => n.lines) ?? [])];
+    const usedDeco = applyDecorations([...lines, ...asideLines], cls.rules, cls.boxes);
+    applyLinks([...lines, ...asideLines], page.links);
     const rules = cls.rules.filter((r) => !r.sources.some((s) => usedDeco.has(s)));
     const boxes = cls.boxes.filter((b) => !usedDeco.has(b.source));
     const det = detectTables(rules, boxes, lines, cls.others, bodySize);
@@ -775,6 +787,24 @@ export function assignHeadings(paragraphs: Paragraph[], paraMeta: Map<Paragraph,
   const textOf = new Map(all.map((p) => [p, plainText(p.inlines).trim()]));
   const sizeKey = (m: ParagraphMeta) => Math.round(m.size * 2) / 2;
   const candidates: { p: Paragraph; m: ParagraphMeta; bySize: boolean }[] = [];
+  // A bold line set at the line pitch right under body text, on the same page, is a line of a
+  // list or a listing ("end while" in an algorithm): headings have space above. Under a bold or
+  // large line it continues a heading of several lines. (Only where spacing is known: the
+  // document layout passes the pages.)
+  const order = new Map(paragraphs.map((p, i) => [p, i]));
+  const tight = (p: Paragraph) => {
+    const i = order.get(p);
+    const pages = options.pageOf;
+    if (!pages || !i) return false;
+    const prev = paragraphs[i - 1]!;
+    const pm = paraMeta.get(prev);
+    const m = paraMeta.get(p);
+    if (!pm || !m || pm.bold || pm.size > bodySize * 1.1) return false;
+    // Lines centred one under the other are a title block.
+    const [a, b] = [pm.lastLine.bbox, m.firstLine.bbox];
+    if (Math.abs(a[0] + a[2] - b[0] - b[2]) < 0.5 * m.size && Math.abs(a[0] - b[0]) > m.size) return false;
+    return p.spaceBefore < 0.2 * bodySize && pages.get(prev) === pages.get(p);
+  };
   for (const p of all) {
     const m = paraMeta.get(p);
     if (!m || m.list || m.lines > 3 || m.chars === 0 || m.chars > 160) continue;
@@ -783,7 +813,7 @@ export function assignHeadings(paragraphs: Paragraph[], paraMeta: Map<Paragraph,
     if (!/\p{L}/u.test(text)) continue;
     if (/[.!?;]["”’)]?$/u.test(text) && text.split(/\s+/).length > 6) continue;
     if (m.size >= bodySize * 1.18 || (m.bold && m.size >= bodySize * 1.1 && !nested.has(p))) candidates.push({ p, m, bySize: true });
-    else if (!nested.has(p) && m.bold && m.lines === 1 && m.chars <= 90 && Math.abs(m.size - bodySize) < 0.6) candidates.push({ p, m, bySize: false });
+    else if (!nested.has(p) && m.bold && m.lines === 1 && m.chars <= 90 && Math.abs(m.size - bodySize) < 0.6 && !tight(p)) candidates.push({ p, m, bySize: false });
   }
   const levelOf = new Map<Paragraph, number>();
 

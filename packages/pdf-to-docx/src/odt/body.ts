@@ -375,7 +375,7 @@ function slideListXml(paras: Paragraph[], ctx: OdtContext, first: BlockOptions):
       x += paragraphXml(p, ctx, opts);
       return;
     }
-    const lvl = item.level;
+    const lvl = { ...item.level, text: item.flat };
     // Impress reads a label's size relative to its text.
     const run = p.inlines.find((i): i is Extract<Inline, { type: "text" }> => i.type === "text" && i.text.trim() !== "");
     const size = lvl.size && run ? pct((lvl.size / Math.max(1, run.style.size)) * 100) : "100%";

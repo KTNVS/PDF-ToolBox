@@ -29,10 +29,11 @@ function slideDrawing(pd: PlacedDrawing, dx: number, dy: number): SlideDrawing {
 function textFrame(p: Paragraph, c: { x0: number; x1: number }, top: number, bottom: number, dx: number, dy: number): SlideItem {
   // Indents are by start and end (a right-to-left paragraph starts on the right). A negative end
   // indent is the fit widening the lines: the frame grows by as much. Lines ragged at the end get
-  // 0.6% more room there, as LibreOffice sets some fonts that much wider than their advances.
+  // 0.6% more room there, as LibreOffice sets some fonts that much wider than their advances, but
+  // not so much that the next line's first word would fit.
   const hang = Math.min(0, p.firstLine);
   const start = p.indentLeft + hang;
-  const slack = p.align === "left" ? 0.006 * (c.x1 - c.x0) : 0;
+  const slack = p.align === "left" ? Math.min(0.006 * (c.x1 - c.x0), p.wrapRoom ?? Infinity) : 0;
   const x = p.bidi ? c.x0 + p.indentRight - slack : c.x0 + start;
   const right = p.bidi ? c.x1 - start : c.x1 - p.indentRight + slack;
   const shift = x - c.x0;

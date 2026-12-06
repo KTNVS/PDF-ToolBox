@@ -6,7 +6,7 @@ import { placedParagraphs, ruledTable } from "../layout/flow.ts";
 import type { Container } from "../layout/paragraphs.ts";
 import type { Line } from "../layout/lines.ts";
 import { mathToLatex } from "../markdown/latex.ts";
-import { inlineText, listLabel, Numbering } from "../slides/common.ts";
+import { inlineText, Numbering } from "../slides/common.ts";
 
 /**
  * The document as JSON: every page broken down into its elements in reading order (headings,
@@ -163,7 +163,7 @@ export function documentJson(
       let el: JsonElement;
       const only = p.inlines.filter((i) => !(i.type === "text" && !i.text.trim()));
       if (only.length === 1 && only[0]!.type === "math" && only[0]!.display) el = { type: "equation", latex: mathToLatex(only[0]!.nodes), box: b };
-      else if (item) el = { type: "listItem", level: p.numbering!.level, label: listLabel(item.level, item.value), ordered: item.level.format !== "bullet", text: t, box: b, runs: rs };
+      else if (item) el = { type: "listItem", level: p.numbering!.level, label: item.label, ordered: item.level.format !== "bullet", text: t, box: b, runs: rs };
       else if (p.styleId?.startsWith("Heading")) el = { type: "heading", level: Number(p.styleId.slice(7)), text: t, box: b, runs: rs };
       else el = { type: role === "body" ? "paragraph" : role, text: t, box: b, align: p.align, runs: rs };
       items.push({ top: b[1], x0: b[0], x1: b[2], el });

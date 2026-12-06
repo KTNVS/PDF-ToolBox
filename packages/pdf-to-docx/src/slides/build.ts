@@ -211,7 +211,7 @@ function alignCells(item: TableItem, d: TextDefaults): void {
  * every paragraph, table and drawing keeps its position on the page instead of flowing.
  */
 export function buildSlideDeck(mupdf: MuPdf, src: PdfSource, indices: number[], options: LayoutOptions): SlideDeck {
-  const A = analyseDocument(mupdf, src, indices, { ...options, footnotes: false, squeeze: false });
+  const A = analyseDocument(mupdf, src, indices, { ...options, footnotes: false, squeeze: false, bandRules: false });
   // The deck takes the most common page size.
   const sizes = new Map<string, { w: number; h: number; n: number }>();
   for (const a of A.analyses) {

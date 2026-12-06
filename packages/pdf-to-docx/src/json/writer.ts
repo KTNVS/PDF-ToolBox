@@ -125,7 +125,7 @@ export function documentJson(
   options: LayoutOptions,
   properties: { title: string | null; author: string | null; subject: string | null; keywords: string | null },
 ): string {
-  const A = analyseDocument(mupdf, src, indices, { ...options, footnotes: false, squeeze: false });
+  const A = analyseDocument(mupdf, src, indices, { ...options, footnotes: false, squeeze: false, bandRules: false });
   // Embedded fonts' names carry the document's tag (see FontLibrary); JSON names the family.
   const d = { font: A.bodyFont, size: A.bodySize, color: A.bodyColor, name: (f: string) => src.fonts?.plainFamily(f) ?? f };
   type Placed = { p: Paragraph; box: Box; role: "body" | "header" | "footer" };

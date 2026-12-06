@@ -196,7 +196,16 @@ function fitWith(input: FitInput, toks: Token[], target: number[], shrinks: numb
         }
       }
       const mid = valid[bestStart + Math.floor((bestLen - 1) / 2)]!;
-      return { widen: Math.round(mid * 20) / 20, spacing: uniform(spacing) };
+      const whole: FitResult = { widen: Math.round(mid * 20) / 20, spacing: uniform(spacing) };
+      // Slides keep one spacing for the paragraph: per-line spacing moves text against the
+      // equation pictures placed over its blanks.
+      if (spacing === 0 || input.slack) return whole;
+      // Letter spacing for every line, set to suit one loose or tight line, can leave another
+      // line with no room to spare (05-graphics p3: +0.15 pt to keep one word off a loose line
+      // squeezed the next to its limit). Spacing just the lines that need it may cost less.
+      const perLine = fitPerLine(input, toks, target, shrinks);
+      const cost = (r: FitResult) => r.spacing.reduce((a, d) => a + Math.abs(d), 0);
+      return perLine && cost(perLine) < cost(whole) ? perLine : whole;
     }
   }
   return fitPerLine(input, toks, target, shrinks);

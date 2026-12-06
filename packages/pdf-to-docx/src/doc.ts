@@ -181,7 +181,12 @@ export type Block = Paragraph | Table;
 export interface Section {
   pageWidth: number;
   pageHeight: number;
-  margins: { top: number; right: number; bottom: number; left: number; header: number; footer: number };
+  /**
+   * `footerTop`: how far above the page's bottom edge the footer's content starts (its rule
+   * included). Word stacks the footer up from `footer`; readers that hang it from the text area's
+   * end (LibreOffice) need it when the text area ends well above the footer.
+   */
+  margins: { top: number; right: number; bottom: number; left: number; header: number; footer: number; footerTop?: number };
   /** Column layout; null for one column. */
   columns: { width: number; space: number }[] | null;
   breakType: "nextPage" | "continuous";

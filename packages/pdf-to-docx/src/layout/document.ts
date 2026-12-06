@@ -1,4 +1,4 @@
-import type { Block, Drawing, Footnote, HeaderFooter, Inline, Paragraph, ParagraphStyleDef, Section, WordDocument } from "../doc.ts";
+import type { Block, Border, Drawing, Footnote, HeaderFooter, Inline, Paragraph, ParagraphStyleDef, Section, WordDocument } from "../doc.ts";
 import type { PdfSource } from "../extract/document.ts";
 import type { MuPdf } from "../extract/mupdfLoader.ts";
 import type { FontInfo, Fragment, GraphicItem, OutlineEntry, PageModel, PathItem, Rect } from "../model.ts";
@@ -7,7 +7,7 @@ import { buildFigures, mergeDotRuns, textBoxForRotated, type FigureContext, type
 import { layoutFlow, type FlowItem } from "./flow.ts";
 import { mapFont, Metrics, wordSize } from "./fonts.ts";
 import { area, intersect, median, overlapArea } from "./geom.ts";
-import { classify, dedupe } from "./graphics.ts";
+import { classify, dedupe, type Rule } from "./graphics.ts";
 import { detectRepeated, type RepeatedBand } from "./headerFooter.ts";
 import { buildLines, type Line } from "./lines.ts";
 import type { FlowContext, ParagraphMeta } from "./paragraphs.ts";
@@ -35,6 +35,8 @@ export interface PageAnalysis {
   rotated: Fragment[];
   /** Lines removed as header/footer. */
   hf: Set<Line>;
+  /** A rule along the running header (under it) or footer (over it), as wide as its text or wider. */
+  bandRules: { header: Rule | null; footer: Rule | null };
 }
 
 /**
@@ -116,6 +118,11 @@ export interface AnalyseOptions extends LayoutOptions {
   footnotes?: boolean;
   /** Fit justified lines with Word's squeezed spaces (default true). Slides don't squeeze. */
   squeeze?: boolean;
+  /**
+   * Leave the running header's and footer's rules out of the page's drawings (default true): the
+   * flowing layout draws them as the parts' paragraph borders. Slides keep them as drawn.
+   */
+  bandRules?: boolean;
 }
 
 /** Everything pass 1 learns about the pages, shared by the flowing (Word) and positioned (slides) layouts. */
@@ -266,7 +273,22 @@ export function analyseDocument(mupdf: MuPdf, src: PdfSource, indices: number[],
     const asideLines = [...hf, ...(fn?.notes.flatMap((n) => n.lines) ?? [])];
     const usedDeco = applyDecorations([...lines, ...asideLines], cls.rules, cls.boxes);
     applyLinks([...lines, ...asideLines], page.links);
-    const rules = cls.rules.filter((r) => !r.sources.some((s) => usedDeco.has(s)));
+    let rules = cls.rules.filter((r) => !r.sources.some((s) => usedDeco.has(s)));
+    // A line under the running header or over the footer belongs to it, not to the page's text:
+    // as a drawing in the body it would stretch Word's text area into the footer (footnotes
+    // then sit on the footer's rule).
+    const bandRule = (band: Line[], kind: "header" | "footer"): Rule | null => {
+      if (band.length === 0) return null;
+      const x0 = Math.min(...band.map((l) => l.bbox[0]));
+      const x1 = Math.max(...band.map((l) => l.bbox[2]));
+      const size = Math.max(...band.map((l) => l.size));
+      const edge = kind === "header" ? Math.max(...band.map((l) => l.bbox[3])) : Math.min(...band.map((l) => l.bbox[1]));
+      const near = (r: Rule) => (kind === "header" ? r.pos > edge - 1 && r.pos < edge + 1.5 * size : r.pos < edge + 1 && r.pos > edge - 1.5 * size);
+      return rules.find((r) => r.orient === "h" && !r.invisible && r.thickness <= 2 && r.from <= x0 + 2 && r.to >= x1 - 2 && near(r)) ?? null;
+    };
+    const bandRules = { header: bandRule(header?.perPage[pi] ?? [], "header"), footer: bandRule(footer?.perPage[pi] ?? [], "footer") };
+    const bandPaths = new Set<PathItem>([bandRules.header, bandRules.footer].flatMap((r) => r?.sources ?? []));
+    if (options.bandRules !== false && bandPaths.size > 0) rules = rules.filter((r) => !r.sources.some((s) => bandPaths.has(s)));
     const boxes = cls.boxes.filter((b) => !usedDeco.has(b.source));
     const det = detectTables(rules, boxes, lines, cls.others, bodySize);
     if (page.tagged) {
@@ -274,7 +296,7 @@ export function analyseDocument(mupdf: MuPdf, src: PdfSource, indices: number[],
       det.tables.push(...tt.tables);
       for (const l of tt.usedLines) det.usedLines.add(l);
     }
-    const used = new Set<PathItem>([...usedDeco, ...det.usedPaths, ...cls.ignored]);
+    const used = new Set<PathItem>([...usedDeco, ...det.usedPaths, ...cls.ignored, ...(options.bandRules !== false ? bandPaths : [])]);
     // Remaining graphics in painting order.
     const leftover: GraphicItem[] = [];
     const seen = new Set<GraphicItem>();
@@ -303,6 +325,7 @@ export function analyseDocument(mupdf: MuPdf, src: PdfSource, indices: number[],
       backgrounds: fig.backgrounds,
       rotated: rot,
       hf,
+      bandRules,
     });
     options.onProgress?.(indices.length + pi + 1, indices.length * 2);
   });
@@ -370,15 +393,26 @@ export function layoutDocument(mupdf: MuPdf, src: PdfSource, indices: number[], 
         bottom = Math.max(bottom, t.bbox[3]);
       }
     }
+    // Without footnotes the text area reaches down to the footer's rule, as the PDF page's does
+    // (a page that stops well short of it ended early). With them it ends at the notes, which
+    // Word sets at its foot, clear of the footer.
+    if (!group.some((a) => a.notes.length > 0)) {
+      for (const a of group) {
+        const r = a.bandRules.footer;
+        if (r) bottom = Math.max(bottom, r.pos + r.thickness / 2);
+      }
+    }
     if (!Number.isFinite(x0)) {
       x0 = 36;
       x1 = W - 36;
       top = 36;
       bottom = H - 36;
     }
-    const hBottom = headerLines.length ? Math.max(...headerLines.map(boxBottom)) : 0;
-    const fTop = footerLines.length ? Math.min(...footerLines.map((l) => boxTop(l, l.size * lineRatio))) : H;
-    const m = {
+    const hRule = headerReps ? analyses[headerReps[0]]!.bandRules.header : null;
+    const fRule = footerReps ? analyses[footerReps[0]]!.bandRules.footer : null;
+    const hBottom = headerLines.length ? Math.max(...headerLines.map(boxBottom), hRule ? hRule.pos + hRule.thickness / 2 : 0) : 0;
+    const fTop = footerLines.length ? Math.min(...footerLines.map((l) => boxTop(l, l.size * lineRatio)), fRule ? fRule.pos - fRule.thickness / 2 : H) : H;
+    const m: Section["margins"] = {
       left: Math.max(0, Math.floor(x0 * 2) / 2),
       right: Math.max(0, W - x1 - 2),
       top: Math.max(0, Math.min(top, H / 3) - 0.5, hBottom + 1),
@@ -388,6 +422,7 @@ export function layoutDocument(mupdf: MuPdf, src: PdfSource, indices: number[], 
     };
     // The text area ends where the PDF's does (a little slack), so Word breaks pages in the same places.
     m.bottom = Math.max(0, H - bottom - 3);
+    if (footerLines.length) m.footerTop = Math.min(m.bottom, H - fTop + 1);
     margins.set(k, m);
   }
 
@@ -403,6 +438,20 @@ export function layoutDocument(mupdf: MuPdf, src: PdfSource, indices: number[], 
     const items: FlowItem[] = lines.map((line) => ({ kind: "line", line, bbox: line.bbox }));
     const { blocks } = layoutFlow(items, c, start, { ...flowCtx, run: { ...flowCtx.run, fields: band.fields } });
     if (blocks[0]?.type === "p") blocks[0].spaceBefore = 0;
+    // Its rule: under the header's last block, over the footer's first (a paragraph's border, or
+    // the edge row's cell borders when the band is a table of left and right parts).
+    const rule = rep.bandRules[kind];
+    const edge = kind === "header" ? blocks[blocks.length - 1] : blocks[0];
+    if (rule && edge) {
+      const side = kind === "header" ? "bottom" : "top";
+      const gap = kind === "header" ? rule.pos - Math.max(...lines.map((l) => l.bbox[3])) : Math.min(...lines.map((l) => l.bbox[1])) - rule.pos;
+      const border: Border = { style: rule.dashed ? "dashed" : "single", width: rule.thickness, color: rule.color, space: Math.max(0, gap - rule.thickness / 2) };
+      if (edge.type === "p") edge.borders = { ...(edge.borders ?? {}), [side]: border };
+      else {
+        const row = kind === "header" ? edge.rows[edge.rows.length - 1] : edge.rows[0];
+        for (const cell of row?.cells ?? []) cell.borders = { ...cell.borders, [side]: { ...border, space: 0 } };
+      }
+    }
     headersFooters.push({ id, kind, blocks });
     return id;
   };

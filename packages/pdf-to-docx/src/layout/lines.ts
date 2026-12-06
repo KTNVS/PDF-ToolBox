@@ -114,10 +114,13 @@ export function buildLines(fragments: Fragment[]): { lines: Line[]; rotated: Fra
       const ta = fragTag(last);
       const tb = fragTag(next);
       if (ta?.block && tb?.block && ta.id !== tb.id && !ta.label) break;
+      // Words of one block element on one baseline are one line however loosely justified (wide
+      // gaps inside it become tabs later).
+      const sameBlock = !!ta?.block && ta.id === tb?.id;
       const gap = next.bbox[0] - last.bbox[2];
       const size = Math.max(next.size, last.size);
       const markerJoin = group.length === 1 && MARKER_RE.test(fragText(last)) && gap < 5 * size;
-      if (gap > 0.8 * size && !markerJoin) break;
+      if (gap > 0.8 * size && !markerJoin && !sameBlock) break;
       used.add(next);
       group.push(next);
       last = next;

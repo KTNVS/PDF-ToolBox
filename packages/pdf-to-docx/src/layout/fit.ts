@@ -45,6 +45,11 @@ export interface FitInput {
    * are stretched or squeezed, so fonts measured from the PDF use this instead.
    */
   naturalSpace: number | null;
+  /**
+   * How far from its advances a renderer may set the text, either way, as a fraction (0 by
+   * default). Line breaks must then hold for widths that much narrower or wider too.
+   */
+  slack?: number;
 }
 
 export interface FitResult {
@@ -166,7 +171,9 @@ export function fitLineBreaks(input: FitInput): FitResult | null {
 
 function fitWith(input: FitInput, toks: Token[], target: number[], shrinks: number[]): FitResult | null {
   const uniform = (d: number) => input.lines.map(() => d);
-  const fits = (first: number, rest: number, delta: (line: number) => number) => shrinks.every((k) => equal(wrap(toks, first, rest, delta, k), target));
+  const scales = input.slack ? [1 - input.slack, 1, 1 + input.slack] : [1];
+  const fits = (first: number, rest: number, delta: (line: number) => number) =>
+    shrinks.every((k) => scales.every((s) => equal(wrap(toks, first * s, rest * s, delta, k), target)));
   const asIs = fits(input.firstWidth, input.restWidth, () => 0);
   // Already breaking as in the PDF: leave it, if ragged text has room to spare both ways (a
   // justified paragraph's width shows, so it stays).
@@ -221,7 +228,7 @@ function fitPerLine(input: FitInput, toks: Token[], target: number[], shrinks: n
       const works = (d: number, m: number) => {
         s[line] = d;
         const at = (w: number) => shrinks.every((sh) => equal(wrap(slice, w, w, (l) => s[l]!, sh), want));
-        return at(avail - m) && at(avail + m);
+        return at(avail * (1 - (input.slack ?? 0)) - m) && at(avail * (1 + (input.slack ?? 0)) + m);
       };
       const d = STEPS.find((x) => works(x, MARGIN)) ?? STEPS.find((x) => works(x, 0));
       if (d === undefined) ok = false;

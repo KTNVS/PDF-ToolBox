@@ -299,6 +299,10 @@ export function groupParagraphs(rows: Line[], container: Container, docRatio: nu
     else if (pitch > Math.max(typicalPitch * 1.3, 1.45) * size || pitch < 0.5 * size) brk = true;
     else if (isBoldLine(prev) !== isBoldLine(row) && (cur.length === 1 || isBoldLine(prev))) brk = true;
     else if (segments(trimmed(prev)).length > 1 || segments(trimmed(row)).length > 1) brk = true;
+    // Lines that kept one left edge, then a line well left of it: the text wrapped around
+    // something (a floated picture) and now runs wider. Even one tagged paragraph is split there,
+    // or its lines would run under the picture.
+    else if (cur.length >= 2 && cur.every((l) => Math.abs(left(l) - left(prev)) < 1.5) && left(row) < left(prev) - 2 * size) brk = true;
     else {
       // Would the next line's first word have fitted on this line? Then the break was forced.
       // Where the room is depends on how the lines are aligned.
@@ -342,6 +346,14 @@ export function groupParagraphs(rows: Line[], container: Container, docRatio: nu
 
 type Align = Paragraph["align"];
 
+/** Median gap between words on a line, or null without word spaces. */
+function wordGap(line: Line): number | null {
+  const t = trimmed(line);
+  const gaps: number[] = [];
+  for (let k = 1; k + 1 < t.length; k++) if (t[k]!.c === " " && t[k - 1]!.c.trim() && t[k + 1]!.c.trim()) gaps.push(t[k + 1]!.x0 - t[k - 1]!.x1);
+  return gaps.length ? median(gaps) : null;
+}
+
 function detectAlign(lines: Line[], c: Container): Align {
   const width = c.x1 - c.x0;
   if (lines.length === 1) {
@@ -364,8 +376,13 @@ function detectAlign(lines: Line[], c: Container): Align {
   const aligned = (ls: Line[]) => ls.every((a, i) => ls.every((b, j) => j <= i || sameRightEdge(a, b)));
   const indentFirst = lefts[0]! >= lefts[1]! - 1;
   if (aligned(lines.slice(0, -1)) && lastRight <= Math.max(...body) + 1 + overhang(lines[lines.length - 1]!) && restAligned && indentFirst) {
-    // Full-width lines whose rights line up: justified (a lone two-line case counts too).
-    if (lines.length > 2 || right(lines[0]!) - left(lines[0]!) > width * 0.6) return "both";
+    // Full-width lines whose rights line up: justified. With two lines there's only one full line,
+    // so it must show it: reaching the container's edge, or wider word spaces than the last line.
+    if (lines.length > 2) return "both";
+    if (right(lines[0]!) - left(lines[0]!) > width * 0.6) {
+      const [a, b] = [wordGap(lines[0]!), wordGap(lines[1]!)];
+      if (c.x1 - right(lines[0]!) < Math.max(3, 0.01 * width) || (a !== null && b !== null && a > b * 1.08 + 0.1)) return "both";
+    }
   }
   if (spread(centers) < 2.5 && spread(lefts) > 3) return "center";
   if (aligned(lines) && spread(lefts) > 3) return "right";
@@ -676,6 +693,9 @@ export function buildParagraph(lines: Line[], c: Container, cursor: number, ctx:
       spacing,
       firstWidth: marker ? full : full - p.firstLine,
       restWidth: full,
+      // Slides (no squeezing): PowerPoint and Impress set some fonts up to 0.6% wider or narrower
+      // than their advances. Ragged frames get room; justified lines must break the same either way.
+      slack: align === "both" && ctx.squeeze === false ? 0.006 : 0,
       metrics: ctx.run.metrics,
       softHyphenAfter,
       spaceAfter,

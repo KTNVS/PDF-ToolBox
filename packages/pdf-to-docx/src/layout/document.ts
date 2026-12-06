@@ -14,7 +14,7 @@ import type { FlowContext, ParagraphMeta } from "./paragraphs.ts";
 import { buildMath, setCmIsMath, type MathRule } from "./math.ts";
 import { detectFootnotes, type FoundNote } from "./footnotes.ts";
 import { joinAcrossPages } from "./pages.ts";
-import { detectTables, type TableRegion } from "./tables.ts";
+import { detectTables, taggedTables, type TableRegion } from "./tables.ts";
 import { styleOf } from "./runs.ts";
 import { boxBottom, boxTop } from "./vertical.ts";
 
@@ -230,6 +230,11 @@ export function analyseDocument(mupdf: MuPdf, src: PdfSource, indices: number[],
     const rules = cls.rules.filter((r) => !r.sources.some((s) => usedDeco.has(s)));
     const boxes = cls.boxes.filter((b) => !usedDeco.has(b.source));
     const det = detectTables(rules, boxes, lines, cls.others, bodySize);
+    if (page.tagged) {
+      const tt = taggedTables(lines.filter((l) => !det.usedLines.has(l)));
+      det.tables.push(...tt.tables);
+      for (const l of tt.usedLines) det.usedLines.add(l);
+    }
     const used = new Set<PathItem>([...usedDeco, ...det.usedPaths, ...cls.ignored]);
     // Remaining graphics in painting order.
     const leftover: GraphicItem[] = [];
@@ -624,7 +629,11 @@ export function layoutDocument(mupdf: MuPdf, src: PdfSource, indices: number[], 
     blocks.unshift(p);
   };
   let current: Segment | null = null;
+  // The last paragraph of each page, where a heading that ends a page in the PDF stays.
+  const pageEnds = new Set<Paragraph>();
   outPages.forEach((o, k) => {
+    const last = o.blocks[o.blocks.length - 1];
+    if (last?.type === "p" && k < outPages.length - 1) pageEnds.add(last);
     const prev = outPages[k - 1];
     const newGroup = !prev || prev.size !== o.size || prev.hdr !== o.hdr || prev.ftr !== o.ftr;
     if (newGroup) {
@@ -705,6 +714,8 @@ export function layoutDocument(mupdf: MuPdf, src: PdfSource, indices: number[], 
     outline: meta.outline.filter((e) => inRange.has(e.page)),
     pageOf,
   });
+  // Kept with the next paragraph, a heading at the foot of a page would move to the next one.
+  for (const p of pageEnds) p.keepNext = false;
 
   return {
     body,
@@ -771,54 +782,71 @@ export function assignHeadings(paragraphs: Paragraph[], paraMeta: Map<Paragraph,
   }
   const levelOf = new Map<Paragraph, number>();
 
-  // The outline: each entry's paragraph is a short one with its title, on its page (or one either side).
-  const outline = options.outline ?? [];
-  const pageOf = options.pageOf;
-  const matched = new Map<Paragraph, number>();
-  if (outline.length > 0 && pageOf) {
-    const byKey = new Map<string, Paragraph[]>();
-    for (const p of all) {
-      const m = paraMeta.get(p);
-      if (!m || m.lines > 3 || m.chars > 200) continue;
-      const k = titleKey(textOf.get(p)!);
-      if (!k) continue;
-      let list = byKey.get(k);
-      if (!list) byKey.set(k, (list = []));
-      list.push(p);
-    }
-    for (const e of outline) {
-      const list = byKey.get(titleKey(e.title))?.filter((p) => !matched.has(p));
-      if (!list?.length) continue;
-      const score = (p: Paragraph) => {
-        const m = paraMeta.get(p)!;
-        return Math.abs(pageOf.get(p)! - e.page) * 10 - (m.bold ? 2 : 0) - m.size / bodySize;
-      };
-      const best = list.filter((p) => pageOf.has(p) && Math.abs(pageOf.get(p)! - e.page) <= 1).sort((a, b) => score(a) - score(b))[0];
-      if (best) matched.set(best, e.level);
-    }
-  }
-  if (matched.size > 0 && matched.size >= outline.length * 0.5) {
-    // What each outline level looks like: size and weight of its paragraphs.
-    const looks = new Map<string, number>();
-    let top = 0;
-    for (const [p, level] of matched) {
-      const m = paraMeta.get(p)!;
-      top = Math.max(top, m.size);
-      const k = `${sizeKey(m)}|${m.bold}`;
-      looks.set(k, Math.min(looks.get(k) ?? Infinity, level));
-    }
-    const larger = [...new Set(candidates.filter((c) => c.bySize && !matched.has(c.p) && c.m.size > top + 0.5).map((c) => sizeKey(c.m)))].sort((a, b) => b - a).slice(0, 2);
-    for (const [p, level] of matched) levelOf.set(p, larger.length + level);
-    for (const c of candidates) {
-      if (matched.has(c.p)) continue;
-      const rank = larger.indexOf(sizeKey(c.m));
-      const look = looks.get(`${sizeKey(c.m)}|${c.m.bold}`);
-      if (rank >= 0) levelOf.set(c.p, rank);
-      else if (look !== undefined) levelOf.set(c.p, larger.length + look);
+  // A tagged PDF names its headings. When it has any, they decide: levels from H1-H6, Title at the
+  // top, and a bare H ranked by size among the others.
+  const tagLevel = (p: Paragraph): number | null => {
+    const b = paraMeta.get(p)?.tag?.block;
+    if (b === "Title") return 0;
+    const k = b ? /^H([1-6]?)$/.exec(b) : null;
+    return k ? (k[1] ? Number(k[1]) - 1 : -1) : null;
+  };
+  const tagged = all.filter((p) => tagLevel(p) !== null);
+  if (tagged.length > 0) {
+    const bare = [...new Set(tagged.filter((p) => tagLevel(p) === -1).map((p) => sizeKey(paraMeta.get(p)!)))].sort((a, b) => b - a);
+    for (const p of tagged) {
+      const l = tagLevel(p)!;
+      levelOf.set(p, l >= 0 ? l : bare.indexOf(sizeKey(paraMeta.get(p)!)));
     }
   } else {
-    const levels = [...new Set(candidates.filter((c) => c.bySize).map((c) => sizeKey(c.m)))].sort((a, b) => b - a);
-    for (const c of candidates) levelOf.set(c.p, Math.min(c.bySize ? levels.indexOf(sizeKey(c.m)) : levels.length, 5));
+    // The outline: each entry's paragraph is a short one with its title, on its page (or one either side).
+    const outline = options.outline ?? [];
+    const pageOf = options.pageOf;
+    const matched = new Map<Paragraph, number>();
+    if (outline.length > 0 && pageOf) {
+      const byKey = new Map<string, Paragraph[]>();
+      for (const p of all) {
+        const m = paraMeta.get(p);
+        if (!m || m.lines > 3 || m.chars > 200) continue;
+        const k = titleKey(textOf.get(p)!);
+        if (!k) continue;
+        let list = byKey.get(k);
+        if (!list) byKey.set(k, (list = []));
+        list.push(p);
+      }
+      for (const e of outline) {
+        const list = byKey.get(titleKey(e.title))?.filter((p) => !matched.has(p));
+        if (!list?.length) continue;
+        const score = (p: Paragraph) => {
+          const m = paraMeta.get(p)!;
+          return Math.abs(pageOf.get(p)! - e.page) * 10 - (m.bold ? 2 : 0) - m.size / bodySize;
+        };
+        const best = list.filter((p) => pageOf.has(p) && Math.abs(pageOf.get(p)! - e.page) <= 1).sort((a, b) => score(a) - score(b))[0];
+        if (best) matched.set(best, e.level);
+      }
+    }
+    if (matched.size > 0 && matched.size >= outline.length * 0.5) {
+      // What each outline level looks like: size and weight of its paragraphs.
+      const looks = new Map<string, number>();
+      let top = 0;
+      for (const [p, level] of matched) {
+        const m = paraMeta.get(p)!;
+        top = Math.max(top, m.size);
+        const k = `${sizeKey(m)}|${m.bold}`;
+        looks.set(k, Math.min(looks.get(k) ?? Infinity, level));
+      }
+      const larger = [...new Set(candidates.filter((c) => c.bySize && !matched.has(c.p) && c.m.size > top + 0.5).map((c) => sizeKey(c.m)))].sort((a, b) => b - a).slice(0, 2);
+      for (const [p, level] of matched) levelOf.set(p, larger.length + level);
+      for (const c of candidates) {
+        if (matched.has(c.p)) continue;
+        const rank = larger.indexOf(sizeKey(c.m));
+        const look = looks.get(`${sizeKey(c.m)}|${c.m.bold}`);
+        if (rank >= 0) levelOf.set(c.p, rank);
+        else if (look !== undefined) levelOf.set(c.p, larger.length + look);
+      }
+    } else {
+      const levels = [...new Set(candidates.filter((c) => c.bySize).map((c) => sizeKey(c.m)))].sort((a, b) => b - a);
+      for (const c of candidates) levelOf.set(c.p, Math.min(c.bySize ? levels.indexOf(sizeKey(c.m)) : levels.length, 5));
+    }
   }
   const used = new Set<number>();
   for (const [p, l] of levelOf) {

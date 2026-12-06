@@ -1,6 +1,7 @@
 import type { Inline, ListDef, Paragraph, TabStop } from "../doc.ts";
+import type { TagRef } from "../model.ts";
 import { median } from "./geom.ts";
-import { isBulletChar, isSymbolBullet, lineText, MARKER_RE, mergeChars, type Line, type StyledChar } from "./lines.ts";
+import { dominantTag, isBulletChar, isSymbolBullet, lineText, MARKER_RE, mergeChars, type Line, type StyledChar } from "./lines.ts";
 import { charsToInlines, isRtlText, logicalOrder, styleOf, SYMBOL_PUA, type RunOptions } from "./runs.ts";
 import { addSpacing, fitLineBreaks } from "./fit.ts";
 import { isMathChar, mathFromChars } from "./math.ts";
@@ -30,6 +31,8 @@ export interface ParagraphMeta {
   list: ListMarker | null;
   firstLine: Line;
   lastLine: Line;
+  /** The structure element most of the paragraph's text is tagged with (Tagged PDF). */
+  tag?: TagRef;
 }
 
 export interface FlowContext {
@@ -198,9 +201,28 @@ function markSequences(rows: Line[]): void {
   }
 }
 
+/**
+ * The block element (paragraph, heading, list body, cell) a line's text is tagged with, its list
+ * label aside. Text only in containers or inline elements has none: tools wrap each run of it
+ * separately, so those wrappers say nothing about paragraphs.
+ */
+const lineTag = (l: Line) => {
+  const t = dominantTag(trimmed(l).filter((c) => !c.tag?.label));
+  return t?.block ? t : undefined;
+};
+
 function detectMarker(line: Line): ListMarker | null {
   const t = trimmed(line);
   if (t.length < 2) return null;
+  // A tagged list label is a marker whatever its spacing.
+  if (t[0]!.tag?.label) {
+    const n = t.findIndex((c) => !c.tag?.label && c.c.trim());
+    if (n > 0) {
+      const word = t.slice(0, n).map((c) => c.c).join("").trim();
+      const bullet = !/[\p{L}\p{N}]/u.test(word);
+      return { kind: bullet ? "bullet" : "enum", text: word, markerX: t[0]!.x0, textX: t[n]!.x0, char: t[0]! };
+    }
+  }
   // The marker is the first word, followed by a space or a visible gap.
   const { word, end: i, next: j } = leadWord(t);
   const symbol = isSymbolBullet(word);
@@ -264,8 +286,14 @@ export function groupParagraphs(rows: Line[], container: Container, docRatio: nu
     const size = Math.max(row.size, prev.size);
     const pitch = row.baseline - prev.baseline;
     let brk = false;
-    if (detectMarker(row) || isDisplayMath(row, container) || isDisplayMath(prev, container)) brk = true;
-    else if (isAmount(prev) && isAmount(row)) brk = true;
+    // Tags: lines of different elements are different paragraphs; within one element, a number or
+    // amount starting a line is just wrapped text.
+    const tagA = lineTag(prev);
+    const tagB = lineTag(row);
+    const sameTag = !!tagA && tagA.id === tagB?.id && !trimmed(row)[0]?.tag?.label;
+    if (tagA && tagB && tagA.id !== tagB.id) brk = true;
+    else if ((detectMarker(row) && !sameTag) || isDisplayMath(row, container) || isDisplayMath(prev, container)) brk = true;
+    else if (isAmount(prev) && isAmount(row) && !sameTag) brk = true;
     else if (isRow(prev) && isRow(row) && !(Math.abs(left(prev) - left(row)) < 1.5 && Math.abs(right(prev) - right(row)) < 1.5)) brk = true;
     else if (Math.abs(row.size - prev.size) > Math.max(0.6, 0.12 * prev.size)) brk = true;
     else if (pitch > Math.max(typicalPitch * 1.3, 1.45) * size || pitch < 0.5 * size) brk = true;
@@ -478,7 +506,8 @@ function mathPieces(chars: StyledChar[], baseline: number): { math: boolean; cha
  * Builds one Word paragraph from its lines. `cursor` is where the previous block ends (Word layout);
  * the result's spacing places the first baseline where the PDF has it.
  */
-export function buildParagraph(lines: Line[], c: Container, cursor: number, ctx: FlowContext): BuiltParagraph {
+/** `next` is the first line of the paragraph that follows in the same flow, if any. */
+export function buildParagraph(lines: Line[], c: Container, cursor: number, ctx: FlowContext, next?: Line): BuiltParagraph {
   if (lines.length === 1 && isDisplayMath(lines[0]!, c)) return buildDisplayMath(lines[0]!, c, cursor, ctx);
   const p = ctx.emptyParagraph();
   const first = lines[0]!;
@@ -496,6 +525,10 @@ export function buildParagraph(lines: Line[], c: Container, cursor: number, ctx:
     lh = median(ds);
   } else {
     lh = first.size * ctx.lineRatio;
+    // One line set closer to the next than the usual pitch (one line per paragraph in a cell or
+    // a slide's text): that pitch, or everything after it drifts down.
+    const d = next ? next.baseline - first.baseline : Infinity;
+    if (next && Math.abs(next.size - first.size) < 0.5 && d < lh) lh = d;
   }
   lh = Math.max(lh, first.size * 0.9);
   p.line = { rule: "exact", value: Math.round(lh * 20) / 20 };
@@ -694,6 +727,7 @@ export function buildParagraph(lines: Line[], c: Container, cursor: number, ctx:
     list: marker,
     firstLine: first,
     lastLine: lines[lines.length - 1]!,
+    tag: dominantTag(textChars),
   });
   return { paragraph: p, top: wordTop, bottom, textTop: hasMath ? boxTop(first, lh) : undefined };
 }

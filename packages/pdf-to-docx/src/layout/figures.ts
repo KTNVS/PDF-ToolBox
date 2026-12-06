@@ -2,7 +2,7 @@ import type { Drawing, ImageAsset, Paragraph, PictureChild, ShapeDrawing, ShapeS
 import type { Char, Fragment, GraphicItem, ImageItem, PathItem, Rect } from "../model.ts";
 import { area, contains, DisjointSet, expand, height, intersect, intersects, unionAll, width } from "./geom.ts";
 import type { Box } from "./graphics.ts";
-import { buildLines, lineText, type Line } from "./lines.ts";
+import { buildLines, dominantTag, lineText, type Line } from "./lines.ts";
 import { charsToInlines, type RunOptions } from "./runs.ts";
 import { lineDescent } from "./vertical.ts";
 
@@ -373,11 +373,21 @@ export function buildFigures(
       const near = expand(bbox, drawn ? 6 : 0);
       const farNear = expand(bbox, plot ? 12 : drawn ? 6 : 0);
       const tick = (l: Line, text: string) => text.length <= 12 && (l.size <= 8 || /^[\d\s.,%+\-−–×^()eE]+$/.test(text));
+      // Tagged PDFs say which text is a figure's (captions aside) and which is running text.
+      const figureText = (l: Line) => {
+        const t = dominantTag(l.chars);
+        return t?.figure != null && t.block !== "Caption";
+      };
+      const prose = (l: Line) => {
+        const t = dominantTag(l.chars);
+        return !!t?.block && (t.figure == null || t.block === "Caption");
+      };
       for (const l of lines) {
         if (usedLines.has(l)) continue;
         const text = lineText(l).trim();
         const short = text.length <= 40 && width(l.bbox) <= width(bbox) + 8;
-        if (contains(bbox, l.bbox, 1.5) || (short && (contains(near, l.bbox, 0) || (tick(l, text) && contains(farNear, l.bbox, 0))))) labels.push(l);
+        if (contains(bbox, l.bbox, 1.5) || (figureText(l) && contains(expand(bbox, 30), l.bbox, 0))) labels.push(l);
+        else if (!prose(l) && short && (contains(near, l.bbox, 0) || (tick(l, text) && contains(farNear, l.bbox, 0)))) labels.push(l);
       }
       // Axis titles beyond the tick labels: text no larger than the labels, next to them.
       if (plot && labels.length > 0) {
@@ -386,7 +396,7 @@ export function buildFigures(
         for (const l of lines) {
           if (usedLines.has(l) || labels.includes(l)) continue;
           const fits = lineText(l).trim().length <= 40 && width(l.bbox) <= width(bbox) + 8;
-          if (l.size <= maxSize && fits && contains(expand(bbox, 24), l.bbox, 0) && intersects(around, l.bbox, 0)) labels.push(l);
+          if (!prose(l) && l.size <= maxSize && fits && contains(expand(bbox, 24), l.bbox, 0) && intersects(around, l.bbox, 0)) labels.push(l);
         }
       }
       // A figure that would swallow lots of running text is really a decorated text area.

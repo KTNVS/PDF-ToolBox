@@ -28,6 +28,11 @@ export interface ConvertOptions {
    * looks as in the PDF. Fonts whose licence forbids editable embedding are left out. Default true.
    */
   embedFonts?: boolean;
+  /**
+   * Take headings, lists, paragraphs and figure text from the PDF's structure tags where it has
+   * them (Tagged PDF), instead of inferring them from the layout. Default true.
+   */
+  tags?: boolean;
 }
 
 export interface ConvertResult {
@@ -55,7 +60,7 @@ const NO_PROPERTIES: WordDocument["properties"] = { title: null, author: null, s
  */
 export async function convertPdfToDocx(pdf: Uint8Array | ArrayBuffer, options: ConvertOptions = {}): Promise<ConvertResult> {
   const mupdf = await loadMuPdf();
-  const src = new PdfSource(mupdf, pdf instanceof Uint8Array ? pdf : new Uint8Array(pdf), { embedFonts: options.embedFonts });
+  const src = new PdfSource(mupdf, pdf instanceof Uint8Array ? pdf : new Uint8Array(pdf), { embedFonts: options.embedFonts, tags: options.tags });
   try {
     const indices = pageIndices(src, options.pages);
     const doc = layoutDocument(mupdf, src, indices, options);
@@ -111,7 +116,7 @@ export async function exportPdf(pdf: Uint8Array | ArrayBuffer, options: ExportOp
   // Page images need no font programs.
   // Font programs only matter where text keeps its look.
   const fontless = print || ["md", "txt", "json", "images"].includes(options.format);
-  const src = new PdfSource(mupdf, pdf instanceof Uint8Array ? pdf : new Uint8Array(pdf), { embedFonts: fontless ? false : options.embedFonts });
+  const src = new PdfSource(mupdf, pdf instanceof Uint8Array ? pdf : new Uint8Array(pdf), { embedFonts: fontless ? false : options.embedFonts, tags: options.tags });
   try {
     const indices = pageIndices(src, options.pages);
     const meta = src.meta();

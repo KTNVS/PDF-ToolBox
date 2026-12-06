@@ -2,7 +2,7 @@ import type { Block, Border, Cell, Drawing, Inline, Paragraph, Row, RunStyle, Ta
 import { assignLists } from "./lists.ts";
 import type { Rect } from "../model.ts";
 import { median, unionAll } from "./geom.ts";
-import type { Line } from "./lines.ts";
+import { dominantTag, type Line } from "./lines.ts";
 import { buildParagraph, groupParagraphs, mergeRows, type Container, type FlowContext } from "./paragraphs.ts";
 import { xGaps, yGaps, type CellRegion, type EdgeStyle, type TableRegion } from "./tables.ts";
 
@@ -138,8 +138,9 @@ export function layoutFlow(items: FlowItem[], c: Container, cursor: number, ctx:
       const rows = mergeRows(u.lines);
       const built: Paragraph[] = [];
       const unitBlocks: Block[] = [];
-      for (const para of groupParagraphs(rows, c, ctx.lineRatio, ctx.rowBaselines)) {
-        const b = buildParagraph(para, c, y, ctx);
+      const paras = groupParagraphs(rows, c, ctx.lineRatio, ctx.rowBaselines);
+      for (const [pi, para] of paras.entries()) {
+        const b = buildParagraph(para, c, y, ctx, paras[pi + 1]?.[0]);
         if (b.equationNumber) unitBlocks.push(numberedEquation(b.paragraph, b.equationNumber, c, ctx));
         else {
           built.push(b.paragraph);
@@ -387,6 +388,9 @@ function headerRows(t: TableRegion): number {
   const headInk = ink(head);
   const bodyInk = ink(body);
   if (headInk.length === 0 || bodyInk.length === 0) return 0;
+  // A tagged PDF marks header cells (TH).
+  const th = (cs: CellRegion[]) => cs.every((c) => c.lines.every((l) => dominantTag(l.chars)?.block === "TH"));
+  if (th(head) && !th(body)) return h;
   const bold = headInk.every((ch) => ch.font.bold) && !bodyInk.every((ch) => ch.font.bold);
   const firstBody = body.filter((c) => c.r0 === h);
   const shaded = head.every((c) => c.fill) && firstBody.some((c) => c.fill !== head[0]!.fill);

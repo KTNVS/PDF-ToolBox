@@ -58,9 +58,10 @@ export function assignLists(paragraphs: Paragraph[], meta: Map<Paragraph, Paragr
       i++;
       continue;
     }
+    // A tagged item's later paragraphs (no marker of their own) don't end the list.
     let j = i;
-    while (j < paragraphs.length && meta.get(paragraphs[j]!)?.list) j++;
-    convertGroup(paragraphs.slice(i, j), meta, lists, fallbackFont);
+    while (j < paragraphs.length && (meta.get(paragraphs[j]!)?.list || meta.get(paragraphs[j]!)?.tag?.item != null)) j++;
+    convertGroup(paragraphs.slice(i, j).filter((p) => meta.get(p)!.list), meta, lists, fallbackFont);
     i = j;
   }
 }

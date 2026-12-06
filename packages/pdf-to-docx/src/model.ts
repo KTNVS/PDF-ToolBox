@@ -60,6 +60,29 @@ export interface Char {
   oy: number;
   /** A lowercase letter drawn as a small capital. */
   smallCaps?: boolean;
+  /** Where the character sits in a Tagged PDF's logical structure. */
+  tag?: TagRef;
+}
+
+/**
+ * A character's place in the PDF's logical structure (Tagged PDF), from its innermost element
+ * outwards. Element ids are unique on their page. Shared by all characters of an element.
+ */
+export interface TagRef {
+  /** Innermost block element: "P", "H1"…"H6", "H", "Title", "Lbl", "LBody", "TD", "TH", "Caption"…, or "" when only containers and inline elements enclose it. */
+  block: string;
+  /** The block element, or the innermost element when there is no block. */
+  id: number;
+  /** Enclosing list item (LI), and how many lists (L) enclose the character. */
+  item: number | null;
+  listDepth: number;
+  /** Inside a list item's label (Lbl). */
+  label: boolean;
+  /** Enclosing table, table row (TR), table cell (TD or TH) and figure. */
+  table: number | null;
+  row: number | null;
+  cell: number | null;
+  figure: number | null;
 }
 
 /** A run of characters with identical style inside one fragment. */
@@ -175,6 +198,8 @@ export interface PageModel {
   links: LinkItem[];
   /** Factor applied to fit Word's maximum page size (1 when the page fits). */
   scale: number;
+  /** The PDF is tagged: characters carry their place in its logical structure. */
+  tagged?: boolean;
 }
 
 export interface OutlineEntry {
@@ -190,4 +215,6 @@ export interface DocumentModel {
   subject: string | null;
   keywords: string | null;
   outline: OutlineEntry[];
+  /** The PDF has a structure tree (Tagged PDF). */
+  tagged: boolean;
 }

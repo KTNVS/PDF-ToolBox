@@ -484,6 +484,12 @@ function mathPieces(chars: StyledChar[], baseline: number): { math: boolean; cha
   const out: { math: boolean; chars: StyledChar[] }[] = [];
   // Symbols of TeX text fonts join maths next to them (digits, brackets, Greek capitals, operators).
   const mathy = (ch: StyledChar) => !ch.footnote && !ch.footnoteRest && (isMathChar(ch) || ((ch.font.tex === "tx" || ch.font.tex === "t1") && !/[A-Za-z]/.test(ch.c) && ch.c.trim() !== ""));
+  // Words of the text font set small as scripts continue the maths they follow: 	ext{model} in
+  // d_{model}. Prose never sits off the baseline in small type (footnote marks aside).
+  const body = Math.max(0, ...chars.map((ch) => ch.size));
+  const scriptWord = (ch: StyledChar) =>
+    !ch.footnote && !ch.footnoteRest && /\p{L}/u.test(ch.c) && ch.size < 0.85 * body && Math.abs(ch.oy - baseline) > 0.15 * ch.size;
+  const joins = (ch: StyledChar) => mathy(ch) || scriptWord(ch);
   let i = 0;
   while (i < chars.length) {
     const ch = chars[i]!;
@@ -508,8 +514,8 @@ function mathPieces(chars: StyledChar[], baseline: number): { math: boolean; cha
     let end = i;
     while (j < chars.length) {
       const cj = chars[j]!;
-      if (mathy(cj)) end = j;
-      else if (cj.c !== " " || !chars[j + 1] || !mathy(chars[j + 1]!)) break;
+      if (joins(cj)) end = j;
+      else if (cj.c !== " " || !chars[j + 1] || !joins(chars[j + 1]!)) break;
       j++;
     }
     const span = chars.slice(start, end + 1);

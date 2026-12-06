@@ -244,7 +244,11 @@ function detectMarker(line: Line): ListMarker | null {
 const AMOUNT_RE = /^[(+\-−–]?\s?[$€£¥₹]?\s?[+\-−–]?\d[\d,.'\u00a0\u202f]*%?\s?[$€£¥₹]?\)?$/u;
 const isAmount = (l: Line) => AMOUNT_RE.test(lineText(l).trim());
 
-const isBoldLine = (l: Line) => trimmed(l).every((c) => !c.c.trim() || c.font.bold);
+/** Bold text, not counting marks after it: "Noam Shazeer∗" (a maths ∗), "Title¹", "Name†". */
+const isBoldLine = (l: Line) => {
+  const text = trimmed(l).filter((c) => c.c.trim() && !c.math && !c.footnote && !c.footnoteRest && c.size >= 0.8 * l.size);
+  return text.length > 0 && text.every((c) => c.font.bold);
+};
 
 /** Splits a run of rows (one column, reading order) into paragraphs. */
 export function groupParagraphs(rows: Line[], container: Container, docRatio: number, rowBaselines: number[] = []): Line[][] {

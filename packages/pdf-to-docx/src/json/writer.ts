@@ -47,11 +47,11 @@ const box = (x0: number, y0: number, x1: number, y1: number): Box => [r1(x0), r1
 const latexOf = (nodes: Parameters<typeof mathToLatex>[0], display: boolean) => (display ? `$$${mathToLatex(nodes)}$$` : `$${mathToLatex(nodes)}$`);
 
 /** Runs of a paragraph, neighbours with the same look merged. Defaults (not bold, the body font...) are left out. */
-function runs(inlines: Inline[], d: { font: string; size: number; color: string }, link?: string): JsonRun[] {
+function runs(inlines: Inline[], d: { font: string; size: number; color: string; name: (font: string) => string }, link?: string): JsonRun[] {
   const out: JsonRun[] = [];
   const look = (s: RunStyle): JsonRun => {
     const r: JsonRun = {};
-    if (s.font !== d.font) r.font = s.font;
+    if (s.font !== d.font) r.font = d.name(s.font);
     if (Math.abs(s.size - d.size) >= 0.25) r.size = r1(s.size);
     if (s.bold) r.bold = true;
     if (s.italic) r.italic = true;
@@ -126,7 +126,8 @@ export function documentJson(
   properties: { title: string | null; author: string | null; subject: string | null; keywords: string | null },
 ): string {
   const A = analyseDocument(mupdf, src, indices, { ...options, footnotes: false, squeeze: false });
-  const d = { font: A.bodyFont, size: A.bodySize, color: A.bodyColor };
+  // Embedded fonts' names carry the document's tag (see FontLibrary); JSON names the family.
+  const d = { font: A.bodyFont, size: A.bodySize, color: A.bodyColor, name: (f: string) => src.fonts?.plainFamily(f) ?? f };
   type Placed = { p: Paragraph; box: Box; role: "body" | "header" | "footer" };
   const pages = A.analyses.map((a) => {
     const place = (lines: Line[], role: (top: number) => Placed["role"]): Placed[] => {
@@ -206,7 +207,7 @@ export function documentJson(
       format: "pdf-toolbox/document",
       version: 1,
       metadata: { ...properties, pages: out.length },
-      defaults: { font: d.font, size: r1(d.size), color: `#${d.color.toUpperCase()}` },
+      defaults: { font: d.name(d.font), size: r1(d.size), color: `#${d.color.toUpperCase()}` },
       pages: out,
     },
     null,

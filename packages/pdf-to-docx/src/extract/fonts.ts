@@ -269,6 +269,44 @@ export class FontLibrary {
   /** Family/style slots already given out, to the base font name that holds them. */
   private readonly slots = new Map<string, string>();
   private readonly advances = new Map<string, number>();
+  private docTag: string | null = null;
+
+  /**
+   * Four letters that end every rebuilt family name. Word keeps an embedded font loaded after its
+   * document closes and sets a later document's font of the same name in it, so two converted
+   * papers in Nimbus Roman would share the first one's subset. The tag comes from
+   * the fonts and characters used: the same document always gets the same names.
+   */
+  private tag(): string {
+    if (this.docTag === null) {
+      let h = 0x811c9dc5;
+      const mix = (n: number) => (h = Math.imul(h ^ n, 0x01000193) >>> 0);
+      const text = (s: string) => {
+        for (let i = 0; i < s.length; i++) mix(s.charCodeAt(i));
+        mix(0);
+      };
+      const programs = [...this.byStream.values()].filter((p) => p.uses.size > 0);
+      programs.sort((a, b) => (a.baseName < b.baseName ? -1 : a.baseName > b.baseName ? 1 : a.data.length - b.data.length));
+      for (const p of programs) {
+        text(p.baseName);
+        for (let i = 0; i < p.data.length; i++) mix(p.data[i]!);
+        for (const ch of [...p.uses.keys()].sort()) {
+          text(ch);
+          for (const gid of p.uses.get(ch)!.keys()) mix(gid);
+        }
+      }
+      let tag = "";
+      for (let i = 0; i < 4; i++, h = Math.floor(h / 26)) tag += String.fromCharCode(65 + (h % 26));
+      this.docTag = tag;
+    }
+    return this.docTag;
+  }
+
+  /** A family name without the document's tag, for output that names fonts without embedding them. */
+  plainFamily(family: string): string {
+    const tag = this.docTag;
+    return tag !== null && family.endsWith(` ${tag}`) ? family.slice(0, -tag.length - 1) : family;
+  }
 
   /** Registers the embedded fonts a page (and its forms) uses. */
   scanPage(page: Page): void {
@@ -503,10 +541,14 @@ export class FontLibrary {
     }
 
     const named = classify(baseName, main, primary);
-    let slot = named;
-    // Word identifies a font by family name (at most 31 characters) and style.
-    const fit = (f: string) => f.slice(0, 31).trim();
-    slot = { ...slot, family: fit(slot.family) };
+    // Word identifies a font by family name (at most 31 characters, here with the document's tag)
+    // and style; a second font claiming the same slot is numbered.
+    const tag = this.tag();
+    const fit = (n: number) => {
+      const suffix = `${n > 1 ? ` ${n}` : ""} ${tag}`;
+      return named.family.slice(0, 31 - suffix.length).trim() + suffix;
+    };
+    let slot = { ...named, family: fit(1) };
     for (let n = 2; ; n++) {
       const key = `${slot.family.toLowerCase()}|${slot.bold}|${slot.italic}`;
       const owner = this.slots.get(key);
@@ -515,7 +557,7 @@ export class FontLibrary {
         break;
       }
       if (owner === baseName) break;
-      slot = { ...slot, family: fit(`${named.family.slice(0, 28)} ${n}`) };
+      slot = { ...slot, family: fit(n) };
     }
 
     const ascent = Math.max(primary.ascent, (main.ascent ?? 0) / upm, yMax / upm, 0.5);

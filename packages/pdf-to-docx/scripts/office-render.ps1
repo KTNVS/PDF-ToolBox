@@ -30,6 +30,10 @@ try {
 } finally {
   if ($word) { try { $word.Quit() } catch {} }
   if ($ppt) { try { $ppt.Quit() } catch {} }
-  Start-Sleep -Milliseconds 800
-  Get-Process WINWORD, POWERPNT -ErrorAction SilentlyContinue | Where-Object { $before -notcontains $_.Id } | Stop-Process -Force
+  # Give Office a few seconds to exit on its own (it can outlive Quit, or start late), then stop
+  # whatever this script started that's still running.
+  $mine = { Get-Process WINWORD, POWERPNT -ErrorAction SilentlyContinue | Where-Object { $before -notcontains $_.Id } }
+  for ($i = 0; $i -lt 10 -and @(& $mine).Count -gt 0; $i++) { Start-Sleep -Milliseconds 500 }
+  Start-Sleep -Milliseconds 500
+  & $mine | Stop-Process -Force
 }

@@ -104,7 +104,16 @@ function composite(node: MathNode, parts: Item[], baseline: number, size: number
 const cx = (i: { x0: number; x1: number }) => (i.x0 + i.x1) / 2;
 
 /** Rows of items (by baseline) directly above or below a bar, used only while they belong to it alone. */
-function exclusiveRows(items: Item[], all: StyledChar[], x0: number, x1: number, from: number, to: number, nearestFirst: "up" | "down"): Item[] {
+function exclusiveRows(
+  items: Item[],
+  all: StyledChar[],
+  x0: number,
+  x1: number,
+  from: number,
+  to: number,
+  nearestFirst: "up" | "down",
+  taken: (c: StyledChar) => boolean = () => false,
+): Item[] {
   const inRange = items.filter((i) => !i.consumed && cx(i) >= x0 - 0.6 && cx(i) <= x1 + 0.6 && i.baseline > Math.min(from, to) && i.baseline < Math.max(from, to));
   if (inRange.length === 0) return [];
   const rows: Item[][] = [];
@@ -118,9 +127,11 @@ function exclusiveRows(items: Item[], all: StyledChar[], x0: number, x1: number,
   for (const row of rows) {
     const b = row[0]!.baseline;
     const s = Math.max(...row.map((i) => i.size));
-    // Any other ink on this baseline next to the bar means the row is running text, not ours.
+    // Any other ink on this baseline next to the bar means the row is running text, not ours
+    // (a big operator's origin isn't a baseline: it hangs from it; ink already in a structure,
+    // such as a neighbouring fraction, is maths).
     const intruder = all.some(
-      (c) => c.c.trim() && !row.some((i) => i.char === c) && Math.abs(c.oy - b) < 0.15 * s && cx(c) < x1 + 3 * s && cx(c) > x0 - 3 * s && (cx(c) < x0 - 0.6 || cx(c) > x1 + 0.6),
+      (c) => c.c.trim() && !hangs(c) && !taken(c) && !row.some((i) => i.char === c) && Math.abs(c.oy - b) < 0.15 * s && cx(c) < x1 + 3 * s && cx(c) > x0 - 3 * s && (cx(c) < x0 - 0.6 || cx(c) > x1 + 0.6),
     );
     if (intruder) break;
     out.push(...row);
@@ -176,54 +187,67 @@ export function buildMath(lines: Line[], rules: MathRule[]): MathPass {
   }
 
   // 2. Radicals and fractions, shortest bars first so inner structures are built before outer ones.
-  for (const rule of [...rules].sort((a, b) => a.x1 - a.x0 - (b.x1 - b.x0))) {
-    const pool = live();
-    const len = rule.x1 - rule.x0;
-    // The radical sign whose right edge meets the bar (blank glyphs next to it stay as spaces).
-    const signs = pool
-      .filter(
-        (i) =>
-          i.char &&
-          isRadical(i.char) &&
-          (Math.abs(i.x1 - rule.x0) <= 1.6 || (rule.x0 > i.x0 && rule.x0 - i.x0 < 1.1 * i.size)) &&
-          rule.y >= i.char.y0 - 2 &&
-          rule.y <= i.char.y1 + 1,
-      )
-      .sort((a, b) => Math.abs(a.x1 - rule.x0) - Math.abs(b.x1 - rule.x0));
-    const rad = signs[0];
-    if (rad) {
-      const s = rad.size;
-      // The radicand sits right under the bar: its tops are just below it (text further down isn't).
-      const inside = pool.filter((i) => i !== rad && cx(i) >= rule.x0 - 0.5 && cx(i) <= rule.x1 + 0.5 && i.top >= rule.y - 0.3 * s && i.top <= rule.y + 0.75 * s);
-      if (inside.length > 0) {
-        const deg = pool.filter((i) => i !== rad && !inside.includes(i) && i.size < rad.size * 0.85 && cx(i) >= rad.x0 - 1 && cx(i) <= rad.x1 && i.baseline < rule.y + 0.6 * s && i.baseline > rule.y - 1.2 * s);
-        const radicandBase = mainBaseline(inside);
-        const node: MathNode = { k: "rad", deg: deg.length ? parseRow(deg) : null, e: parseRow(inside) };
-        composites.push(composite(node, [rad, ...inside, ...deg], radicandBase, rad.size, [{ x0: rule.x0, x1: rule.x1, top: rule.y - 0.5, bottom: rule.y }]));
-        for (const src of rule.sources) usedRules.add(src);
+  // A fraction whose rows were refused for ink beside them is tried again once the others are
+  // built: two fractions side by side share baselines (R(T)/T = O(1/√T)).
+  const itemOf_ = new Map<StyledChar, Item>();
+  for (const i of items) if (i.char) itemOf_.set(i.char, i);
+  let taken: (c: StyledChar) => boolean = () => false;
+  const retry: MathRule[] = [];
+  const bars = [...rules].sort((a, b) => a.x1 - a.x0 - (b.x1 - b.x0));
+  for (let pass = 0; pass < 2; pass++) {
+    for (const rule of pass === 0 ? bars : retry) {
+      const pool = live();
+      const len = rule.x1 - rule.x0;
+      // The radical sign whose right edge meets the bar (blank glyphs next to it stay as spaces).
+      const signs = pool
+        .filter(
+          (i) =>
+            i.char &&
+            isRadical(i.char) &&
+            (Math.abs(i.x1 - rule.x0) <= 1.6 || (rule.x0 > i.x0 && rule.x0 - i.x0 < 1.1 * i.size)) &&
+            rule.y >= i.char.y0 - 2 &&
+            rule.y <= i.char.y1 + 1,
+        )
+        .sort((a, b) => Math.abs(a.x1 - rule.x0) - Math.abs(b.x1 - rule.x0));
+      const rad = signs[0];
+      if (rad) {
+        const s = rad.size;
+        // The radicand sits right under the bar: its tops are just below it (text further down isn't).
+        const inside = pool.filter((i) => i !== rad && cx(i) >= rule.x0 - 0.5 && cx(i) <= rule.x1 + 0.5 && i.top >= rule.y - 0.3 * s && i.top <= rule.y + 0.75 * s);
+        if (inside.length > 0) {
+          const deg = pool.filter((i) => i !== rad && !inside.includes(i) && i.size < rad.size * 0.85 && cx(i) >= rad.x0 - 1 && cx(i) <= rad.x1 && i.baseline < rule.y + 0.6 * s && i.baseline > rule.y - 1.2 * s);
+          const radicandBase = mainBaseline(inside);
+          const node: MathNode = { k: "rad", deg: deg.length ? parseRow(deg) : null, e: parseRow(inside) };
+          composites.push(composite(node, [rad, ...inside, ...deg], radicandBase, rad.size, [{ x0: rule.x0, x1: rule.x1, top: rule.y - 0.5, bottom: rule.y }]));
+          for (const src of rule.sources) usedRules.add(src);
+          continue;
+        }
+      }
+      // A fraction bar has its numerator just above and denominator just below, both within its width.
+      const s = Math.max(5, ...pool.filter((i) => cx(i) >= rule.x0 && cx(i) <= rule.x1 && Math.abs(i.baseline - rule.y) < 30).map((i) => i.size));
+      const num = exclusiveRows(pool, allChars, rule.x0, rule.x1, rule.y - 2.6 * s, rule.y - 0.06 * s, "up", taken);
+      const den = exclusiveRows(pool, allChars, rule.x0, rule.x1, rule.y + 0.4 * s, rule.y + 2.6 * s, "down", taken);
+      if (num.length === 0 || den.length === 0) {
+        if (pass === 0) retry.push(rule);
         continue;
       }
+      // Numerator and denominator are tight expressions; table rows have wide gaps between cells.
+      const loose = (xs: Item[]) => {
+        const sorted = [...xs].sort((a, b) => a.x0 - b.x0);
+        return sorted.some((it, k) => k > 0 && it.x0 - Math.max(...sorted.slice(0, k).map((p) => p.x1)) > 1.5 * s);
+      };
+      if (loose(num) || loose(den)) continue;
+      const width = (xs: Item[]) => Math.max(...xs.map((i) => i.x1)) - Math.min(...xs.map((i) => i.x0));
+      const widest = Math.max(width(num), width(den));
+      if (widest < len - 4 || widest > len + 3) continue;
+      const mathy = [...num, ...den].some((i) => i.node || (i.char && (isMathKind(i.char.font.tex) || /\d/.test(i.char.c))));
+      if (!mathy) continue;
+      const size = Math.max(...[...num, ...den].map((i) => i.size));
+      // Main-line baseline sits a quarter em below the bar (the maths axis).
+      composites.push(composite({ k: "f", num: parseRow(num), den: parseRow(den) }, [...num, ...den], rule.y + 0.25 * Math.max(size, s), Math.max(size, s), [{ x0: rule.x0, x1: rule.x1, top: rule.y, bottom: rule.y }]));
+      for (const src of rule.sources) usedRules.add(src);
     }
-    // A fraction bar has its numerator just above and denominator just below, both within its width.
-    const s = Math.max(5, ...pool.filter((i) => cx(i) >= rule.x0 && cx(i) <= rule.x1 && Math.abs(i.baseline - rule.y) < 30).map((i) => i.size));
-    const num = exclusiveRows(pool, allChars, rule.x0, rule.x1, rule.y - 2.6 * s, rule.y - 0.06 * s, "up");
-    const den = exclusiveRows(pool, allChars, rule.x0, rule.x1, rule.y + 0.4 * s, rule.y + 2.6 * s, "down");
-    if (num.length === 0 || den.length === 0) continue;
-    // Numerator and denominator are tight expressions; table rows have wide gaps between cells.
-    const loose = (xs: Item[]) => {
-      const sorted = [...xs].sort((a, b) => a.x0 - b.x0);
-      return sorted.some((it, k) => k > 0 && it.x0 - Math.max(...sorted.slice(0, k).map((p) => p.x1)) > 1.5 * s);
-    };
-    if (loose(num) || loose(den)) continue;
-    const width = (xs: Item[]) => Math.max(...xs.map((i) => i.x1)) - Math.min(...xs.map((i) => i.x0));
-    const widest = Math.max(width(num), width(den));
-    if (widest < len - 4 || widest > len + 3) continue;
-    const mathy = [...num, ...den].some((i) => i.node || (i.char && (isMathKind(i.char.font.tex) || /\d/.test(i.char.c))));
-    if (!mathy) continue;
-    const size = Math.max(...[...num, ...den].map((i) => i.size));
-    // Main-line baseline sits a quarter em below the bar (the maths axis).
-    composites.push(composite({ k: "f", num: parseRow(num), den: parseRow(den) }, [...num, ...den], rule.y + 0.25 * Math.max(size, s), Math.max(size, s), [{ x0: rule.x0, x1: rule.x1, top: rule.y, bottom: rule.y }]));
-    for (const src of rule.sources) usedRules.add(src);
+    taken = (c) => !!itemOf_.get(c)?.consumed;
   }
 
   // 3. Big operators with limits above and below.
@@ -295,11 +319,14 @@ export function buildMath(lines: Line[], rules: MathRule[]): MathPass {
       math: comp.node!,
     };
     const near = (l: Line) => comp.x0 < l.bbox[2] + 3 * comp.size && comp.x1 > l.bbox[0] - 3 * comp.size && l.chars.some((c) => c.c.trim());
+    // A structure without a baseline (a big operator) sits on the maths axis: its line's baseline
+    // is a quarter em below its middle.
+    const axis = (comp.top + comp.bottom) / 2 + 0.25 * comp.size;
     const host = Number.isNaN(hostBaseline)
-      ? out.find((l) => near(l) && l.baseline > comp.top && l.baseline < comp.bottom)
+      ? out.filter((l) => near(l) && l.baseline > comp.top && l.baseline < comp.bottom).sort((a, b) => Math.abs(a.baseline - axis) - Math.abs(b.baseline - axis))[0]
       : out.find((l) => near(l) && Math.abs(l.baseline - hostBaseline) < 0.35 * comp.size);
     if (host) pseudo.oy = host.baseline;
-    else if (Number.isNaN(hostBaseline)) pseudo.oy = (comp.top + comp.bottom) / 2 + 0.25 * comp.size;
+    else if (Number.isNaN(hostBaseline)) pseudo.oy = axis;
     if (host) {
       host.chars = mergeChars(host.chars, [pseudo]);
       host.bbox = [Math.min(host.bbox[0], comp.x0), Math.min(host.bbox[1], comp.top), Math.max(host.bbox[2], comp.x1), Math.max(host.bbox[3], comp.bottom)];
@@ -351,13 +378,15 @@ function joinMathLines(lines: Line[]): Line[] {
       if (ink.length === 0 || !hasMath(l)) continue;
       // Big operators, delimiters and radicals hang from their origin: they belong to the line
       // whose baseline runs through them.
-      const hangOnly = ink.every((c) => hangs(c));
+      // So does one with its scripts beside it (an inline ∑ with its upper limit).
+      const hangSize = Math.max(0, ...ink.filter(hangs).map((c) => c.size));
+      const hangOnly = hangSize > 0 && ink.every((c) => hangs(c) || c.size < 0.85 * hangSize);
       const host = lines.find((h) => {
         if (h === l || !h.chars.some((c) => c.c.trim())) return false;
         const gap = Math.max(l.bbox[0] - h.bbox[2], h.bbox[0] - l.bbox[2]);
         if (hangOnly && h.chars.some((c) => !hangs(c) && c.c.trim())) {
-          const top = Math.min(...ink.map((c) => c.oy)) - 0.2 * l.size;
-          const bottom = Math.max(...ink.map((c) => Math.max(c.oy + 1.6 * l.size, c.y1)));
+          const top = Math.min(...ink.filter(hangs).map((c) => c.oy)) - 0.2 * l.size;
+          const bottom = Math.max(...ink.filter(hangs).map((c) => Math.max(c.oy + 1.6 * l.size, c.y1)));
           if (h.baseline > top && h.baseline < bottom && gap < 1.2 * Math.max(l.size, h.size)) return true;
         }
         const scriptOnly = ink.every((c) => c.size < h.size * 0.85) && Math.abs(l.baseline - h.baseline) < 0.6 * h.size && l.bbox[0] < h.bbox[2] + 0.3 * h.size && l.bbox[2] > h.bbox[0] - 0.3 * h.size;
@@ -449,7 +478,9 @@ function parseRow(items: Item[]): MathNode[] {
     const e = last ? [last] : [];
     const sym = last && last.k === "r" ? last.text : "";
     if (last && NARY.includes(sym) && sym.length === 1) {
-      atoms.push(...base, { k: "nary", chr: sym, sub: sub.length ? parseRow(sub) : null, sup: sup.length ? parseRow(sup) : null, e: [], limits: INTEGRALS.includes(sym) ? "subSup" : "undOvr" });
+      // Scripts found here sit beside the operator, as TeX sets limits in running text (limits
+      // centred above and below were taken as such before).
+      atoms.push(...base, { k: "nary", chr: sym, sub: sub.length ? parseRow(sub) : null, sup: sup.length ? parseRow(sup) : null, e: [], limits: "subSup" });
     } else if (sup.length && sub.length) atoms.push(...base, { k: "subsup", e, sub: parseRow(sub), sup: parseRow(sup) });
     else if (sup.length) atoms.push(...base, { k: "sup", e, sup: parseRow(sup) });
     else atoms.push(...base, { k: "sub", e, sub: parseRow(sub) });

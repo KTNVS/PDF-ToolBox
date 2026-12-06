@@ -143,8 +143,13 @@ function pageLayoutXml(name: string, s: Section, hasHeader: boolean, hasFooter: 
   x += hasHeader
     ? `<style:header-style><style:header-footer-properties fo:min-height="${pt(Math.max(0, m.top - m.header))}" fo:margin-bottom="0pt" style:dynamic-spacing="true"/></style:header-style>`
     : "<style:header-style/>";
+  // The footer's content starts at its own top, the space above it up to the text area kept as its
+  // margin (LibreOffice sets the content at the top of the footer area). Dynamic spacing would let
+  // the text, and the footnotes at its foot, run down into that margin.
+  const footerTop = Math.max(m.footer, Math.min(m.bottom, m.footerTop ?? m.bottom));
+  const gap = Math.max(0, m.bottom - footerTop);
   x += hasFooter
-    ? `<style:footer-style><style:header-footer-properties fo:min-height="${pt(Math.max(0, m.bottom - m.footer))}" fo:margin-top="0pt" style:dynamic-spacing="true"/></style:footer-style>`
+    ? `<style:footer-style><style:header-footer-properties fo:min-height="${pt(footerTop - m.footer)}" fo:margin-top="${pt(gap)}" style:dynamic-spacing="${gap > 0 ? "false" : "true"}"/></style:footer-style>`
     : "<style:footer-style/>";
   return x + "</style:page-layout>";
 }

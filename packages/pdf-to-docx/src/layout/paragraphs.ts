@@ -283,8 +283,16 @@ export function groupParagraphs(rows: Line[], container: Container, docRatio: nu
 
   // Lines split into columns by wide gaps (a table row, a tabbed line) are paragraphs of their own;
   // the gap after a list marker followed by words is the marker's tab, not a column ("1.2     An
-  // inspector is ..."), while a number after it is table data ("(C)    256").
+  // inspector is ..."), while a number after it is table data ("(C)    256"). A justified line of
+  // few words spreads them as wide as the lines beside it, its gaps still spaces.
+  const justifiedRow = (i: number) => {
+    const l = rows[i]!;
+    if (!spacedGaps(trimmed(l))) return false;
+    return [rows[i - 1], rows[i + 1]].some((n) => n && Math.abs(left(n) - left(l)) < 1.5 && sameRightEdge(n, l) && segments(trimmed(n)).length === 1);
+  };
+  const stretched = new Set(rows.filter((_, i) => justifiedRow(i)));
   const columnar = (l: Line) => {
+    if (stretched.has(l)) return false;
     const t = trimmed(l);
     const marker = detectMarker(l);
     const body = marker ? t.filter((c) => c.x0 >= marker.textX - 0.5) : t;
@@ -425,6 +433,18 @@ function segments(chars: StyledChar[]): StyledChar[][] {
   }
   segs.push(cur);
   return segs.filter((s) => s.length > 0);
+}
+
+/** Every wide gap between a line's segments holds a space: words spread by justification, not columns. */
+function spacedGaps(chars: StyledChar[]): boolean {
+  const segs = segments(chars);
+  if (segs.length < 2) return false;
+  for (let k = 1; k < segs.length; k++) {
+    const a = chars.indexOf(segs[k - 1]![segs[k - 1]!.length - 1]!);
+    const b = chars.indexOf(segs[k]![0]!);
+    if (!chars.slice(a + 1, b).some((c) => c.c === " ")) return false;
+  }
+  return true;
 }
 
 const LEADER_RE = /^[.\s·…_-]{4,}$/;
@@ -679,7 +699,9 @@ export function buildParagraph(lines: Line[], c: Container, cursor: number, ctx:
     }
     const rtl = isRtlText(chars);
     anyRtl ||= rtl;
-    const segs = rtl ? [logicalOrder(chars)] : segments(chars);
+    // A justified line spread to the paragraph's width keeps its wide spaces as spaces, not tabs.
+    const spread = align === "both" && li < lines.length - 1 && Math.abs(right(line) - maxRight) < 1.5 && spacedGaps(chars);
+    const segs = rtl ? [logicalOrder(chars)] : spread ? [chars] : segments(chars);
     fitLines.push(chars);
     softHyphenAfter.push(false);
     spaceAfter.push(false);

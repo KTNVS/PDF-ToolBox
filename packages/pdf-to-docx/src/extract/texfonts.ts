@@ -88,11 +88,18 @@ const OT1_TT_LOW = "ΓΔΘΛΞΠΣΥΦΨΩ" + "↑↓'¡¿" + "ıȷ`´ˇ˘¯˚¸
 const BB: Record<string, string> = { C: "ℂ", H: "ℍ", N: "ℕ", P: "ℙ", Q: "ℚ", R: "ℝ", Z: "ℤ" };
 
 /**
+ * Math italic letters some PDFs' ToUnicode maps get wrong (an old glyph list): epsilon1 as "ǫ"
+ * (o with ogonek) and mu as the micro sign.
+ */
+const OML_FIX: Record<string, string> = { "\u01eb": "\u03f5", "\u00b5": "\u03bc" };
+
+/**
  * Maps a character mupdf reported for a TeX font. `c` is either proper Unicode (mupdf knew the glyph)
  * or the raw code (it didn't). Codes that can't be real for the font are translated.
  */
 export function remapTexChar(kind: TexKind, c: string): string {
   const cp = c.codePointAt(0)!;
+  if (kind === "mi" && OML_FIX[c]) return OML_FIX[c];
   if (c === " " || cp > 0x7f) return c;
   switch (kind) {
     case "ex":

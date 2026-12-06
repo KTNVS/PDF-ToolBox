@@ -322,7 +322,18 @@ function bulletXml(w: Writer, item: { level: ListLevelDef; value: number } | nul
 
 const ALIGN: Record<Paragraph["align"], string> = { left: "l", center: "ctr", right: "r", both: "just" };
 
-function paragraphXml(w: Writer, ctx: SlideCtx, p: Paragraph): string {
+/**
+ * PowerPoint sets exact line spacing in whole points, half up (14.5 pt lines are 15 pt apart).
+ * Where that would push a paragraph's last line more than 2 pt down, into the text below, the
+ * spacing is rounded down instead; otherwise it stays exact for other readers.
+ */
+function lineSpacing(pts: number, lines: number): number {
+  const shown = Math.floor(pts + 0.5);
+  return shown > pts && (shown - pts) * (lines - 1) > 2 ? Math.floor(pts) : pts;
+}
+
+/** `lines` is how many lines the paragraph takes, where its frame tells (1 when unknown). */
+function paragraphXml(w: Writer, ctx: SlideCtx, p: Paragraph, lines = 1): string {
   const ps = pieces(p.inlines, w.d);
   const item = w.numbering.next(p);
   const marL = Math.max(0, w.e(p.indentLeft));
@@ -339,7 +350,7 @@ function paragraphXml(w: Writer, ctx: SlideCtx, p: Paragraph): string {
   const pictured = !hasText(ps) && p.inlines.some((i) => i.type === "math" && i.picture);
   if (pictured && p.line.rule === "auto") pPr += `<a:lnSpc><a:spcPts val="${Math.min(158400, Math.round(paraSize(p, ps, w.d) * w.k * 100))}"/></a:lnSpc>`;
   else if (p.line.rule === "auto") pPr += `<a:lnSpc><a:spcPct val="${Math.round(Math.max(0.1, p.line.value) * 100000)}"/></a:lnSpc>`;
-  else pPr += `<a:lnSpc><a:spcPts val="${Math.max(0, Math.min(158400, Math.round(p.line.value * w.k * 100)))}"/></a:lnSpc>`;
+  else pPr += `<a:lnSpc><a:spcPts val="${Math.max(0, Math.min(158400, Math.round(lineSpacing(p.line.value * w.k, lines) * 100)))}"/></a:lnSpc>`;
   if (p.spaceBefore > 0) pPr += `<a:spcBef><a:spcPts val="${Math.min(158400, Math.round(p.spaceBefore * w.k * 100))}"/></a:spcBef>`;
   if (p.spaceAfter > 0) pPr += `<a:spcAft><a:spcPts val="${Math.min(158400, Math.round(p.spaceAfter * w.k * 100))}"/></a:spcAft>`;
   pPr += bulletXml(w, item);
@@ -358,8 +369,11 @@ function paragraphXml(w: Writer, ctx: SlideCtx, p: Paragraph): string {
   return `<a:p><a:pPr${attrs}>${pPr}</a:pPr>${runs}${rPr(w, ctx, endStyle, null, "a:endParaRPr")}</a:p>`;
 }
 
-function txBodyXml(w: Writer, ctx: SlideCtx, paragraphs: Paragraph[], bodyPr: string, tag = "p:txBody"): string {
-  const body = paragraphs.map((p) => paragraphXml(w, ctx, p)).join("") || `<a:p><a:endParaRPr lang="en-US" dirty="0"/></a:p>`;
+function txBodyXml(w: Writer, ctx: SlideCtx, paragraphs: Paragraph[], bodyPr: string, tag = "p:txBody", height?: number): string {
+  // A frame holding one paragraph is as tall as its lines.
+  const lines = (p: Paragraph) =>
+    height !== undefined && paragraphs.length === 1 && p.line.rule !== "auto" && p.line.value > 0 ? Math.max(1, Math.round((height - p.spaceBefore - p.spaceAfter) / p.line.value)) : 1;
+  const body = paragraphs.map((p) => paragraphXml(w, ctx, p, lines(p))).join("") || `<a:p><a:endParaRPr lang="en-US" dirty="0"/></a:p>`;
   return `<${tag}>${bodyPr}<a:lstStyle/>${body}</${tag}>`;
 }
 
@@ -369,7 +383,7 @@ function textFrameXml(w: Writer, ctx: SlideCtx, item: Extract<SlideItem, { kind:
   return (
     `<p:sp><p:nvSpPr><p:cNvPr id="${id}" name="Text ${id}"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>` +
     `<p:spPr>${xfrm(w, item.x, item.y, item.width, item.height)}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/></p:spPr>` +
-    txBodyXml(w, ctx, item.paragraphs, `<a:bodyPr wrap="${wrap}" lIns="0" tIns="0" rIns="0" bIns="0" rtlCol="0" anchor="t"><a:noAutofit/></a:bodyPr>`) +
+    txBodyXml(w, ctx, item.paragraphs, `<a:bodyPr wrap="${wrap}" lIns="0" tIns="0" rIns="0" bIns="0" rtlCol="0" anchor="t"><a:noAutofit/></a:bodyPr>`, "p:txBody", item.height) +
     "</p:sp>"
   );
 }

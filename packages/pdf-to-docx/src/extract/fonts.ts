@@ -4,6 +4,7 @@ import type { Contour } from "../fontfile/outline.ts";
 import { parseSfnt, scaleContours } from "../fontfile/sfnt.ts";
 import { buildTrueType, type TtfGlyph } from "../fontfile/ttf.ts";
 import { parseType1 } from "../fontfile/type1.ts";
+import { parseType3 } from "../fontfile/type3.ts";
 import type { EmbeddedFontFile } from "../doc.ts";
 import type { EmbeddedFace, EmbedSource } from "../model.ts";
 
@@ -24,7 +25,17 @@ export interface GlyphHit {
 
 export const glyphKey = (font: string, x: number, y: number): string => `${font}|${Math.round(x * 10)}|${Math.round(y * 10)}`;
 
-type Kind = "sfnt" | "cff" | "type1";
+type Kind = "sfnt" | "cff" | "type1" | "type3";
+
+/** A Type 3 font's glyph procedures, by character code, and what its FontDescriptor says. */
+interface Type3Source {
+  matrix: number[];
+  procs: Map<number, Uint8Array>;
+  family: string | null;
+  bold: boolean;
+  italicAngle: number;
+  fixedPitch: boolean;
+}
 
 interface Use {
   /** Advance at size 1 (the PDF's width for the glyph). */
@@ -61,6 +72,7 @@ class Program implements EmbedSource {
   bold = false;
   italic = false;
   started = false;
+  type3: Type3Source | null = null;
   private readonly library: FontLibrary;
 
   constructor(library: FontLibrary, baseName: string, kind: Kind, data: Uint8Array, ascent: number, descent: number) {
@@ -94,6 +106,25 @@ function sniff(data: Uint8Array, key: string): Kind | null {
 }
 
 function parseProgram(p: Program): Parsed {
+  if (p.kind === "type3") {
+    const src = p.type3!;
+    const t = parseType3(src.matrix, src.procs);
+    return {
+      upm: t.upm,
+      // mupdf's glyph ids for Type 3 fonts are character codes.
+      glyph: (gid) => t.glyph(gid),
+      family: src.family,
+      subfamily: null,
+      weight: src.bold ? "Bold" : null,
+      fsType: null,
+      ascent: null,
+      descent: null,
+      italicAngle: src.italicAngle,
+      fixedPitch: src.fixedPitch,
+      underlinePosition: null,
+      underlineThickness: null,
+    };
+  }
   if (p.kind === "type1") {
     const t = parseType1(p.data);
     return {
@@ -354,7 +385,10 @@ export class FontLibrary {
       const d = ref.resolve();
       const name = (o: PDFObject) => (o.isName() ? o.asName() : null);
       const subtype = name(d.get("Subtype"));
-      if (subtype === "Type3") return;
+      if (subtype === "Type3") {
+        if (ref.isIndirect()) this.addType3(ref.asIndirect(), d);
+        return;
+      }
       const names = [name(d.get("BaseFont"))];
       let desc = d.get("FontDescriptor");
       if (subtype === "Type0") {
@@ -398,6 +432,67 @@ export class FontLibrary {
     } catch {
       // A malformed font dictionary: its text keeps a substitute font.
     }
+  }
+
+  /**
+   * A Type 3 font with path glyphs, named by its FontDescriptor (Chrome splits a face over several
+   * Type 3 fonts: they share the name and merge). mupdf names it after its object.
+   */
+  private addType3(num: number, d: PDFObject): void {
+    const desc = d.get("FontDescriptor");
+    const str = (o: PDFObject) => (o.isName() ? o.asName() : o.isString() ? o.asString() : null);
+    const fontName = desc.isDictionary() ? str(desc.get("FontName")) : null;
+    const raw = fontName ?? str(d.get("BaseFont")) ?? str(d.get("Name"));
+    const procsDict = d.get("CharProcs");
+    const enc = d.get("Encoding");
+    if (!raw || !procsDict.isDictionary() || !enc.isDictionary()) return;
+    // Character codes to glyph names: the Differences array.
+    const names = new Map<number, string>();
+    const diffs = enc.get("Differences");
+    if (diffs.isArray()) {
+      let code = 0;
+      for (let i = 0; i < diffs.length; i++) {
+        const v = diffs.get(i);
+        if (v.isNumber()) code = v.asNumber();
+        else if (v.isName()) names.set(code++, v.asName());
+      }
+    }
+    const procs = new Map<number, Uint8Array>();
+    const parts: Uint8Array[] = [];
+    for (const [code, glyph] of names) {
+      const s = procsDict.get(glyph);
+      if (!s.isStream()) continue;
+      const bytes = s.readStream().asUint8Array().slice();
+      procs.set(code, bytes);
+      parts.push(bytes);
+    }
+    if (procs.size === 0) return;
+    const m = d.get("FontMatrix");
+    const matrix = m.isArray() && m.length === 6 ? Array.from({ length: 6 }, (_, i) => m.get(i).asNumber()) : [0.001, 0, 0, 0.001, 0, 0];
+    const num_ = (k: string) => (desc.isDictionary() && desc.get(k).isNumber() ? desc.get(k).asNumber() : 0);
+    const bold = num_("FontWeight") >= 600;
+    const italicAngle = num_("ItalicAngle");
+    // Faces of one family share a FontName (variable fonts): the style keeps them apart.
+    let baseName = raw.replace(/^[A-Z]{6}\+/, "");
+    if (bold && !/bold|black|heavy|semi|demi/i.test(baseName)) baseName += baseName.includes("-") ? "Bold" : "-Bold";
+    if (italicAngle !== 0 && !/italic|oblique/i.test(baseName)) baseName += baseName.includes("-") ? "Italic" : "-Italic";
+    const data = new Uint8Array(parts.reduce((a, b) => a + b.length, 0));
+    let at = 0;
+    for (const b of parts) {
+      data.set(b, at);
+      at += b.length;
+    }
+    const program = new Program(this, baseName, "type3", data, 0, 0);
+    program.type3 = {
+      matrix,
+      procs,
+      family: desc.isDictionary() ? str(desc.get("FontFamily")) : null,
+      bold,
+      italicAngle,
+      fixedPitch: (num_("Flags") & 1) !== 0,
+    };
+    this.byStream.set(`type3:${num}`, program);
+    this.byName.set(`Type3 (${num} 0 R)`, program);
   }
 
   /** The embeddable program behind a font name, if there is exactly one. */

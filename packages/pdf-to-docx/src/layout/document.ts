@@ -1,7 +1,7 @@
 import type { Block, Drawing, Footnote, HeaderFooter, Inline, Paragraph, ParagraphStyleDef, Section, WordDocument } from "../doc.ts";
 import type { PdfSource } from "../extract/document.ts";
 import type { MuPdf } from "../extract/mupdfLoader.ts";
-import type { Fragment, GraphicItem, OutlineEntry, PageModel, PathItem, Rect } from "../model.ts";
+import type { FontInfo, Fragment, GraphicItem, OutlineEntry, PageModel, PathItem, Rect } from "../model.ts";
 import { applyDecorations, applyLinks, vectorBullets } from "./decorations.ts";
 import { buildFigures, mergeDotRuns, textBoxForRotated, type FigureContext, type PlacedDrawing } from "./figures.ts";
 import { layoutFlow, type FlowItem } from "./flow.ts";
@@ -35,6 +35,32 @@ export interface PageAnalysis {
   rotated: Fragment[];
   /** Lines removed as header/footer. */
   hf: Set<Line>;
+}
+
+/**
+ * Marks the fonts the PDF kerns: at least 2% of their letter pairs sit closer than the letters'
+ * advances (Calibri printed by a browser), not none or a stray few (PowerPoint's own export, or
+ * Times, which has few pairs to kern).
+ */
+function markKerned(lines: Line[]): void {
+  const stats = new Map<string, { fonts: Set<FontInfo>; pairs: number; kerned: number }>();
+  for (const l of lines) {
+    const cs = l.chars;
+    for (let i = 0; i + 1 < cs.length; i++) {
+      const a = cs[i]!;
+      const b = cs[i + 1]!;
+      if (a.font !== b.font || a.size !== b.size || Math.abs(a.oy - b.oy) > 0.01 || !/\p{L}/u.test(a.c) || !/\p{L}/u.test(b.c)) continue;
+      let s = stats.get(a.font.name);
+      if (!s) stats.set(a.font.name, (s = { fonts: new Set(), pairs: 0, kerned: 0 }));
+      s.fonts.add(a.font);
+      s.pairs++;
+      if (b.x0 - a.x1 < -0.012 * a.size) s.kerned++;
+    }
+  }
+  for (const s of stats.values()) {
+    const kerned = s.kerned >= 5 && s.kerned >= 0.02 * s.pairs;
+    for (const f of s.fonts) f.kerned = kerned;
+  }
 }
 
 export function emptyParagraph(): Paragraph {
@@ -126,6 +152,7 @@ export function analyseDocument(mupdf: MuPdf, src: PdfSource, indices: number[],
     options.onProgress?.(pages.length, indices.length * 2);
   }
   const allLines = pages.map((p) => buildLines(p.fragments));
+  markKerned(allLines.flatMap((a) => a.lines));
 
   // Document statistics.
   const sizeEntries: [number, number][] = [];

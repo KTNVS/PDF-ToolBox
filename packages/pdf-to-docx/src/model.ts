@@ -21,6 +21,8 @@ export interface FontInfo {
   tex: TexKind | null;
   /** The PDF's embedded font program, which can be embedded in the DOCX in turn. */
   embed: EmbedSource | null;
+  /** Set by the layout: the PDF kerns this font (some letter pairs sit closer than their advances). */
+  kerned?: boolean;
 }
 
 /** A font rebuilt from the PDF's font program for embedding in the DOCX. */

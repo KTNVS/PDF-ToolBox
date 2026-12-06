@@ -27,6 +27,11 @@ export interface RunStyle {
   scale: number;
   /** Right-to-left script run. */
   rtl: boolean;
+  /**
+   * Pair kerning: the reader has the PDF's own font (not a substitute or a rebuilt copy) and the
+   * PDF kerned it. Only slides ask for it; Word and Writer documents keep their spacing.
+   */
+  kern?: boolean;
 }
 
 /** Equation content (Office Math). Lengths don't apply: Word lays maths out itself. */

@@ -23,17 +23,24 @@ function slideDrawing(pd: PlacedDrawing, dx: number, dy: number): SlideDrawing {
 }
 
 /**
+ * Room to add at the end of ragged lines. Where the fit set the width (lines break as in the PDF
+ * for text 0.6% narrower or wider), none. Otherwise 0.6%, as LibreOffice sets some fonts that much
+ * wider than their advances, but not so much that the next line's first word would fit.
+ */
+function raggedSlack(p: Paragraph, c: { x0: number; x1: number }): number {
+  return Math.min(0.006 * (c.x1 - c.x0), p.wrapRoom ?? Infinity);
+}
+
+/**
  * A text frame for one paragraph: the frame starts where its leftmost line can start (a hanging
  * marker), so indents become relative to the frame and the right indent becomes the frame's width.
  */
 function textFrame(p: Paragraph, c: { x0: number; x1: number }, top: number, bottom: number, dx: number, dy: number): SlideItem {
   // Indents are by start and end (a right-to-left paragraph starts on the right). A negative end
-  // indent is the fit widening the lines: the frame grows by as much. Lines ragged at the end get
-  // 0.6% more room there, as LibreOffice sets some fonts that much wider than their advances, but
-  // not so much that the next line's first word would fit.
+  // indent is the fit widening the lines: the frame grows by as much.
   const hang = Math.min(0, p.firstLine);
   const start = p.indentLeft + hang;
-  const slack = p.align === "left" ? Math.min(0.006 * (c.x1 - c.x0), p.wrapRoom ?? Infinity) : 0;
+  const slack = p.align === "left" ? raggedSlack(p, c) : 0;
   const x = p.bidi ? c.x0 + p.indentRight - slack : c.x0 + start;
   const right = p.bidi ? c.x1 - start : c.x1 - p.indentRight + slack;
   const shift = x - c.x0;

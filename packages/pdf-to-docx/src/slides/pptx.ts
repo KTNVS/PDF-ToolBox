@@ -278,6 +278,8 @@ function rPr(w: Writer, ctx: SlideCtx, s: RunStyle, link: string | null, tag = "
   const raised = s.vertAlign === "baseline" && Math.abs(s.position) >= 0.25 && s.size > 0;
   const size = Math.min(4000, Math.max(1, s.size * w.k * (raised ? 1.5 : 1)));
   let attrs = ` lang="en-US" sz="${Math.round(size * 100)}"`;
+  // Kerned as in the PDF, where PowerPoint has the PDF's own font (Calibri printed by a browser).
+  if (s.kern) attrs += ' kern="100"';
   if (s.bold) attrs += ' b="1"';
   if (s.italic) attrs += ' i="1"';
   if (s.underline !== "none") attrs += ` u="${UNDERLINE[s.underline]}"`;

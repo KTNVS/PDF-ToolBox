@@ -30,7 +30,7 @@ export function styleOf(c: StyledChar, baseline: number, fallbackFont: string): 
   const m = mapFont(c.font);
   const family = m.symbol && !isPua(c.c) && !SYMBOL_PUA[c.c] ? fallbackFont : m.family;
   const shift = baseline - c.oy;
-  return {
+  const style: RunStyle = {
     font: family,
     size: wordSize(c.size),
     bold: m.bold,
@@ -46,6 +46,8 @@ export function styleOf(c: StyledChar, baseline: number, fallbackFont: string): 
     scale: 100,
     rtl: isRtl(c.c),
   };
+  if (c.font.kerned && !m.embedded && !m.substitute && !m.symbol && family === m.family) style.kern = true;
+  return style;
 }
 
 const RTL_RE = /[֐-ࣿיִ-﷿ﹰ-﻿]/;
@@ -82,7 +84,7 @@ export function logicalOrder<T extends { c: string; x0: number }>(chars: T[]): T
 export const SYMBOL_PUA: Record<string, string> = { "•": "", "·": "" };
 
 const styleKey = (s: RunStyle) =>
-  `${s.font}|${s.size}|${s.bold}|${s.italic}|${s.underline}|${s.strike}|${s.color}|${s.shading}|${s.position}|${s.rtl}|${s.smallCaps}`;
+  `${s.font}|${s.size}|${s.bold}|${s.italic}|${s.underline}|${s.strike}|${s.color}|${s.shading}|${s.position}|${s.rtl}|${s.smallCaps}|${s.kern}`;
 
 /** Average extra spacing per character that makes the substitute font as wide as the PDF text. */
 function spacingCorrection(chars: StyledChar[], next: StyledChar | null, opts: RunOptions): number {

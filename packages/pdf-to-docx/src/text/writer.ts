@@ -1,5 +1,5 @@
 import type { Block, Cell, Inline, Paragraph, Table, WordDocument } from "../doc.ts";
-import { inlineText, listLabel, mathText, Numbering } from "../slides/common.ts";
+import { inlineText, mathText, Numbering } from "../slides/common.ts";
 
 const plain = (inlines: Inline[]): string => inlines.map((i) => (i.type === "text" ? i.text : i.type === "link" ? plain(i.children) : "")).join("");
 
@@ -62,7 +62,7 @@ export function writeText(doc: WordDocument): string {
       const item = numbering.next(b);
       const t = text(b);
       if (!t) continue;
-      if (item) parts.push({ text: `${"  ".repeat(b.numbering!.level)}${listLabel(item.level, item.value)} ${t}`, list: true });
+      if (item) parts.push({ text: `${"  ".repeat(b.numbering!.level)}${item.label} ${t}`, list: true });
       // Numbers kept as text ("1. ", "a) ") make a list all the same.
       else parts.push({ text: t, list: /^(?:[•◦▪●○■*\-–]|\(?(?:\d{1,3}|[a-zA-Z]|[ivxlcdmIVXLCDM]{1,6})[.)])\s/.test(t) });
     }

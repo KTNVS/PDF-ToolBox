@@ -181,8 +181,8 @@ export class Numbering {
     this.lists = new Map(lists.map((l) => [l.numId, l]));
   }
 
-  /** The level and the item's number (for bullets, 1). */
-  next(p: Paragraph): { level: ListLevelDef; value: number } | null {
+  /** The level, the item's number (for bullets, 1) and its label ("3.", "(b)", "1.2.1"). */
+  next(p: Paragraph): ListItem | null {
     if (!p.numbering) return null;
     const def = this.lists.get(p.numbering.numId);
     const level = def?.levels[p.numbering.level];
@@ -192,8 +192,32 @@ export class Numbering {
     const k = p.numbering.level;
     counts[k]!++;
     for (let j = k + 1; j < 9; j++) counts[j] = 0;
-    return { level, value: level.start + counts[k]! - 1 };
+    const valueAt = (j: number) => (def.levels[j]?.start ?? 1) + Math.max(1, counts![j]!) - 1;
+    const value = valueAt(k);
+    // "%1.%2.%3": each number in its own level's format; `flat` keeps only this level's live.
+    const number = (j: number) => listLabel({ ...(def.levels[j] ?? level), text: "%1" }, valueAt(j));
+    const flat = compound(level) ? level.text.replace(/%(\d)/g, (_, d: string) => (Number(d) - 1 === k ? "%1" : number(Number(d) - 1))) : level.text;
+    const label = compound(level) ? level.text.replace(/%(\d)/g, (_, d: string) => number(Number(d) - 1)) : listLabel(level, value);
+    return { level, value, label, flat };
   }
+}
+
+export interface ListItem {
+  level: ListLevelDef;
+  value: number;
+  /** The label as shown: "3.", "(b)", "1.2.1". */
+  label: string;
+  /** The level text with the levels above as literal text ("1.2.%1"), for one-level readers. */
+  flat: string;
+}
+
+/**
+ * A numbered level whose label is more than its own number and "." or ")": the numbers of the
+ * levels above ("%1.%2") or a typed prefix ("3.%1"). Readers that number one level at a time
+ * (slides, Markdown) set its label as text.
+ */
+export function compound(level: ListLevelDef): boolean {
+  return level.format !== "bullet" && !/^\(?%\d[.)]?$/.test(level.text);
 }
 
 /** Number label pieces of a level text such as "%1." or "(%2)". */

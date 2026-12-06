@@ -1,7 +1,7 @@
 import { strToU8, zipSync, type Zippable } from "fflate";
 import type { Border, Cell, EmbeddedFontFile, GroupDrawing, Inline, ListLevelDef, Paragraph, PictureChild, RunStyle, ShapeDrawing, ShapeStyle, Table, TextBoxDrawing } from "../doc.ts";
 import { esc } from "../docx/xml.ts";
-import { hasText, labelParts, MediaStore, Numbering, paraSize, pieces, plainStyle, singleLine, type Piece, type TextDefaults } from "./common.ts";
+import { compound, hasText, labelParts, MediaStore, Numbering, paraSize, pieces, plainStyle, singleLine, type ListItem, type Piece, type TextDefaults } from "./common.ts";
 import type { SlideDeck, SlideItem } from "./model.ts";
 
 /**
@@ -308,17 +308,16 @@ const AUTONUM: Record<Exclude<ListLevelDef["format"], "bullet">, string> = {
   upperRoman: "romanUc",
 };
 
-function bulletXml(w: Writer, item: { level: ListLevelDef; value: number } | null): string {
+function bulletXml(w: Writer, item: ListItem | null): string {
   if (!item) return "<a:buNone/>";
   const lvl = item.level;
   let x = "";
   if (lvl.color) x += `<a:buClr>${colorXml(lvl.color)}</a:buClr>`;
   if (lvl.size) x += `<a:buSzPts val="${Math.round(Math.min(4000, Math.max(1, lvl.size * w.k)) * 100)}"/>`;
-  if (lvl.format === "bullet") {
-    if (lvl.font) x += `<a:buFont ${w.typeface(lvl.font)}/>`;
-    return x + `<a:buChar char="${esc(lvl.text || "•")}"/>`;
-  }
   if (lvl.font) x += `<a:buFont ${w.typeface(lvl.font)}/>`;
+  if (lvl.format === "bullet") return x + `<a:buChar char="${esc(lvl.text || "•")}"/>`;
+  // Automatic numbers show one level only, so "1.2.1" is the paragraph's own text (paragraphXml).
+  if (compound(lvl)) return "<a:buNone/>";
   const { prefix, suffix } = labelParts(lvl.text);
   const kind = prefix === "(" && suffix === ")" ? "ParenBoth" : suffix === ")" ? "ParenR" : suffix === "" && lvl.format === "decimal" ? "Plain" : "Period";
   const start = Math.max(1, Math.min(32767, item.value));
@@ -365,6 +364,14 @@ function paragraphXml(w: Writer, ctx: SlideCtx, p: Paragraph, lines = 1): string
     pPr += `<a:tabLst>${tabs.map((t) => `<a:tab pos="${Math.min(51206400, w.e(t.pos))}" algn="${algn(t.align)}"/>`).join("")}</a:tabLst>`;
   }
   let runs = "";
+  if (item && compound(item.level)) {
+    // The label, then a tab to the hanging indent, as bulletXml leaves it out.
+    const first = ps.find((x): x is Extract<Piece, { kind: "text" }> => x.kind === "text");
+    const base = first?.style ?? plainStyle(w.d);
+    const l = item.level;
+    const style = { ...base, font: l.font ?? base.font, size: l.size ?? base.size, color: l.color ?? base.color, bold: l.bold, italic: false, underline: "none" as const, strike: false };
+    runs += `<a:r>${rPr(w, ctx, style, null)}<a:t>${esc(item.label)}	</a:t></a:r>`;
+  }
   for (const x of ps) {
     if (x.kind === "text") runs += `<a:r>${rPr(w, ctx, x.style, x.link)}<a:t>${esc(x.text)}</a:t></a:r>`;
     else if (x.kind === "tab") runs += `<a:r>${rPr(w, ctx, x.style, null)}<a:t>\t</a:t></a:r>`;

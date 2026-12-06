@@ -281,6 +281,15 @@ export function groupParagraphs(rows: Line[], container: Container, docRatio: nu
   const textRight = rows.length > 0 ? Math.max(...rows.map(right)) : container.x1;
   const wrapsAtText = rows.filter((r) => right(r) > textRight - 0.15 * (textRight - container.x0)).length >= 3;
 
+  // Lines split into columns by wide gaps (a table row, a tabbed line) are paragraphs of their own;
+  // the gap after a list marker followed by words is the marker's tab, not a column ("1.2     An
+  // inspector is ..."), while a number after it is table data ("(C)    256").
+  const columnar = (l: Line) => {
+    const t = trimmed(l);
+    const marker = detectMarker(l);
+    const body = marker ? t.filter((c) => c.x0 >= marker.textX - 0.5) : t;
+    return segments(marker && /\p{L}/u.test(body[0]?.c ?? "") ? body : t).length > 1;
+  };
   for (const row of rows) {
     if (cur.length === 0) {
       cur.push(row);
@@ -302,7 +311,7 @@ export function groupParagraphs(rows: Line[], container: Container, docRatio: nu
     else if (Math.abs(row.size - prev.size) > Math.max(0.6, 0.12 * prev.size)) brk = true;
     else if (pitch > Math.max(typicalPitch * 1.3, 1.45) * size || pitch < 0.5 * size) brk = true;
     else if (isBoldLine(prev) !== isBoldLine(row) && (cur.length === 1 || isBoldLine(prev))) brk = true;
-    else if (segments(trimmed(prev)).length > 1 || segments(trimmed(row)).length > 1) brk = true;
+    else if (columnar(prev) || columnar(row)) brk = true;
     // Lines that kept one left edge, then a line well left of it: the text wrapped around
     // something (a floated picture) and now runs wider. Even one tagged paragraph is split there,
     // or its lines would run under the picture.
@@ -314,7 +323,7 @@ export function groupParagraphs(rows: Line[], container: Container, docRatio: nu
       const sameLeft = Math.abs(left(prev) - left(row)) < 1.5;
       const sameRight = sameRightEdge(prev, row);
       const sameCenter = Math.abs(left(prev) + right(prev) - left(row) - right(row)) < 4;
-      let room = (wrapsAtText ? Math.min(container.x1, textRight + spaceW) : container.x1) - right(prev);
+      let room = (wrapsAtText ? Math.min(container.x1, textRight) : container.x1) - right(prev);
       // Right-aligned blocks have room on the left; a full-width line under one indented as far as
       // a paragraph's first line is just a justified paragraph with a first-line indent.
       const fullWidth = left(row) - container.x0 < 1.5 && right(row) > container.x1 - 3 && left(prev) - container.x0 <= 4 * size;
@@ -449,7 +458,7 @@ function equationNumber(chars: StyledChar[], c: Container): { body: StyledChar[]
  * A display equation: a line that is mostly mathematics (maths fonts, maths structures, symbols)
  * with at most a couple of words of text (operator names like "softmax").
  */
-export function isDisplayMath(line: Line, c: Container): boolean {
+export function isDisplayMath(line: Line, c: Container, gaps?: { above: number; below: number; nextIsMaths: boolean }): boolean {
   let chars = trimmed(line);
   const eq = equationNumber(chars, c);
   if (eq) chars = eq.body;
@@ -475,7 +484,12 @@ export function isDisplayMath(line: Line, c: Container): boolean {
   const x0 = Math.min(...ink.map((ch) => ch.x0));
   const x1 = Math.max(...ink.map((ch) => ch.x1));
   const centred = Math.abs((x0 + x1) / 2 - (c.x0 + c.x1) / 2) < 0.12 * (c.x1 - c.x0);
-  const apart = eq !== null || x0 - c.x0 > 2 * line.size || centred;
+  // Only indented, plain symbols must also be set off by space above or below, or go on in maths
+  // below (a multi-line display): the nested lines of an algorithm are indented at the line pitch
+  // ("t ← t + 1"). Structures (∫ with limits, fractions) are display maths whatever the spacing,
+  // which their tall boxes make hard to measure.
+  const spaced = !gaps || structures > 0 || gaps.nextIsMaths || Math.max(gaps.above, gaps.below) > 0.25 * line.size;
+  const apart = eq !== null || centred || (x0 - c.x0 > 2 * line.size && spaced);
   if (!apart) return false;
   if (structures > 0 && words <= 1) return true;
   return words <= 1 && share >= 0.6 && ink.length >= 3;
@@ -540,7 +554,11 @@ function mathPieces(chars: StyledChar[], baseline: number): { math: boolean; cha
  */
 /** `next` is the first line of the paragraph that follows in the same flow, if any. */
 export function buildParagraph(lines: Line[], c: Container, cursor: number, ctx: FlowContext, next?: Line): BuiltParagraph {
-  if (lines.length === 1 && isDisplayMath(lines[0]!, c)) return buildDisplayMath(lines[0]!, c, cursor, ctx);
+  if (lines.length === 1) {
+    const l0 = lines[0]!;
+    const gaps = { above: l0.bbox[1] - cursor, below: next ? next.bbox[1] - l0.bbox[3] : Infinity, nextIsMaths: !!next && isDisplayMath(next, c) };
+    if (isDisplayMath(l0, c, gaps)) return buildDisplayMath(l0, c, cursor, ctx);
+  }
   const p = ctx.emptyParagraph();
   const first = lines[0]!;
   let marker = detectMarker(first);
@@ -592,7 +610,10 @@ export function buildParagraph(lines: Line[], c: Container, cursor: number, ctx:
   // point where a next line's first word would have fitted: its middle is safest for any renderer.
   if (align === "left" && lines.length > 1) {
     const edge = wrapEdge(lines);
-    if (edge) p.indentRight = Math.max(0, c.x1 - (edge.lower + edge.upper) / 2);
+    if (edge) {
+      p.indentRight = Math.max(0, c.x1 - (edge.lower + edge.upper) / 2);
+      p.wrapRoom = (edge.upper - edge.lower) / 2;
+    }
   }
   if (p.indentLeft < 0) p.indentLeft = 0;
 

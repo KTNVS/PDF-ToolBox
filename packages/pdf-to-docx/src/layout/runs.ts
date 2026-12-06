@@ -101,12 +101,17 @@ function spacingCorrection(chars: StyledChar[], next: StyledChar | null, opts: R
     if (isSpace && opts.justified && opts.naturalSpace) adv = opts.naturalSpace * c.size;
     // Word's width: the substitute's metrics, or (same font) the PDF's advance at Word's size.
     const known = charAdvance(m, opts.metrics, c);
-    if (known === null && (m.metrics || m.embedded)) return 0;
+    // A character the metrics don't cover (a dash or € missing from them) is left out of the
+    // comparison; it still takes the spacing, so it still counts.
+    if (known === null && (m.metrics || m.embedded)) {
+      n++;
+      continue;
+    }
     pdf += adv;
     sub += known !== null ? known * wordSize(c.size) : adv * sizeRatio(c.size);
     n++;
   }
-  if (n < 2) return 0;
+  if (n < 2 || pdf === 0) return 0;
   const delta = (pdf - sub) / n;
   const size = chars[0]!.size;
   return Math.max(-0.12 * size, Math.min(0.3 * size, delta));

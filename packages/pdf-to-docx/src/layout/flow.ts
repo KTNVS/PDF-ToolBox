@@ -336,7 +336,10 @@ function layoutTable(band: { cols: Node[]; bounds: [number, number][]; bbox: Rec
       cells.push(cell);
       rowBottom = Math.max(rowBottom, r.cursor);
     });
-    rows.push({ height: Math.max(1, rowBottom - y), heightRule: "atLeast", cells, header: false, cantSplit: false });
+    // A row running to the foot of the page gets no minimum height: Word moves a row whose minimum
+    // doesn't fit to the next page whole rather than breaking it (04-columns lost a third of page 1).
+    const atFoot = !!ctx.pageArea && b.bbox[3] > ctx.pageArea[1] - 24;
+    rows.push({ height: atFoot ? 1 : Math.max(1, rowBottom - y), heightRule: "atLeast", cells, header: false, cantSplit: false });
     y = rowBottom;
   }
   const columns = xs.slice(1).map((x, i) => x - xs[i]!);

@@ -272,7 +272,11 @@ function geometryXml(w: Writer, shape: ShapeDrawing): string {
 const UNDERLINE: Record<RunStyle["underline"], string> = { none: "none", single: "sng", double: "dbl", dotted: "dotted", dash: "dash", wave: "wavy" };
 
 function rPr(w: Writer, ctx: SlideCtx, s: RunStyle, link: string | null, tag = "a:rPr"): string {
-  const size = Math.min(4000, Math.max(1, s.size * w.k));
+  // PowerPoint sets any run with a baseline offset at 2/3 of its size (LibreOffice at 58%), the
+  // offset being a share of the full size. Text the PDF raised or lowered already has its small
+  // size, so it is written 1.5 times larger to come out at that size.
+  const raised = s.vertAlign === "baseline" && Math.abs(s.position) >= 0.25 && s.size > 0;
+  const size = Math.min(4000, Math.max(1, s.size * w.k * (raised ? 1.5 : 1)));
   let attrs = ` lang="en-US" sz="${Math.round(size * 100)}"`;
   if (s.bold) attrs += ' b="1"';
   if (s.italic) attrs += ' i="1"';
@@ -281,7 +285,8 @@ function rPr(w: Writer, ctx: SlideCtx, s: RunStyle, link: string | null, tag = "
   if (s.smallCaps) attrs += ' cap="small"';
   if (Math.abs(s.charSpacing) >= 0.01) attrs += ` spc="${Math.max(-400000, Math.min(400000, Math.round(s.charSpacing * w.k * 100)))}"`;
   let baseline = s.vertAlign === "superscript" ? 30 : s.vertAlign === "subscript" ? -25 : 0;
-  if (Math.abs(s.position) >= 0.25 && s.size > 0) baseline = (s.position / s.size) * 100;
+  if (raised) baseline = ((s.position * w.k) / size) * 100;
+  else if (Math.abs(s.position) >= 0.25 && s.size > 0) baseline = (s.position / s.size) * 100;
   if (baseline) attrs += ` baseline="${Math.round(Math.max(-100, Math.min(100, baseline)) * 1000)}"`;
   attrs += ' dirty="0"';
   const face = w.typeface(s.font);

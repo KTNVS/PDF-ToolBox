@@ -444,8 +444,12 @@ function cellXml(w: Writer, ctx: SlideCtx, cell: Cell | null, merge: string, hei
   const paragraphs = c.blocks.flatMap((b): Paragraph[] => (b.type === "p" ? [b] : b.rows.flatMap((r) => r.cells.flatMap((x) => x.blocks.filter((y): y is Paragraph => y.type === "p")))));
   // Blank paragraphs only matter where they hold text below them in place.
   const shown = (p: Paragraph) => hasText(pieces(p.inlines, w.d)) || p.inlines.some((i) => i.type === "math");
-  const usable = paragraphs.filter((p, k) => k === 0 || shown(p) || paragraphs.slice(k + 1).some(shown));
-  const m = c.margins;
+  let usable = paragraphs.filter((p, k) => k === 0 || shown(p) || paragraphs.slice(k + 1).some(shown));
+  // A negative right indent is the fit widening a line, which DrawingML can't express: take the
+  // room from the cell's right inset, and move the other paragraphs' right edges in to match.
+  const widen = Math.min(c.margins.right, Math.max(0, ...usable.map((p) => -p.indentRight)));
+  if (widen > 0) usable = usable.map((p) => ({ ...p, indentRight: p.indentRight + widen }));
+  const m = { ...c.margins, right: c.margins.right - widen };
   const anchor = c.vAlign === "center" ? "ctr" : c.vAlign === "bottom" ? "b" : "t";
   const tcPr =
     `<a:tcPr marL="${w.e(m.left)}" marR="${w.e(m.right)}" marT="${w.e(m.top)}" marB="${w.e(m.bottom)}" anchor="${anchor}">` +

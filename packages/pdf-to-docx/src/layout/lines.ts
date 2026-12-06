@@ -1,5 +1,5 @@
 import type { MathNode } from "../doc.ts";
-import type { Char, FontInfo, Fragment, LinkItem, Rect } from "../model.ts";
+import type { Char, FontInfo, Fragment, LinkItem, Rect, TagRef } from "../model.ts";
 import { overlap1, union } from "./geom.ts";
 
 export interface StyledChar extends Char {
@@ -27,6 +27,24 @@ export interface Line {
   chars: StyledChar[];
   /** For rotated text: the writing direction. */
   dir: [number, number];
+}
+
+/** The tag most of these characters carry, if most carry one. */
+export function dominantTag(chars: { c: string; tag?: TagRef }[]): TagRef | undefined {
+  // By element: inline wrappers inside an element carry copies of its tag.
+  const count = new Map<number, { tag: TagRef; n: number }>();
+  let text = 0;
+  for (const ch of chars) {
+    if (!ch.c.trim()) continue;
+    text++;
+    if (!ch.tag) continue;
+    const e = count.get(ch.tag.id);
+    if (e) e.n++;
+    else count.set(ch.tag.id, { tag: ch.tag, n: 1 });
+  }
+  let best: { tag: TagRef; n: number } | undefined;
+  for (const e of count.values()) if (!best || e.n > best.n) best = e;
+  return best && best.n * 2 > text ? best.tag : undefined;
 }
 
 const BULLETS = "•●○◦▪■□◆◇►▶▸➢➤✓✔✗✘❖➔→⁃∙·‣⦿⦾◘◙★☆♦";
@@ -91,6 +109,11 @@ export function buildLines(fragments: Fragment[]): { lines: Line[]; rotated: Fra
         if (!next || g.bbox[0] < next.bbox[0]) next = g;
       }
       if (!next) break;
+      // Tagged text of two block elements (two table cells, two columns) stays apart; a list label
+      // joins its item.
+      const ta = fragTag(last);
+      const tb = fragTag(next);
+      if (ta?.block && tb?.block && ta.id !== tb.id && !ta.label) break;
       const gap = next.bbox[0] - last.bbox[2];
       const size = Math.max(next.size, last.size);
       const markerJoin = group.length === 1 && MARKER_RE.test(fragText(last)) && gap < 5 * size;
@@ -103,6 +126,8 @@ export function buildLines(fragments: Fragment[]): { lines: Line[]; rotated: Fra
   }
   return { lines, rotated };
 }
+
+const fragTag = (f: Fragment) => dominantTag(f.spans.flatMap((s) => s.chars));
 
 function makeLine(id: number, group: Fragment[]): Line {
   let bbox = group[0]!.bbox;

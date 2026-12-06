@@ -4,3 +4,6 @@ dist/
 Thumbs.db
 *.local
 test_pdfs/
+packages/pdf-to-docx/tools/oxv/bin/
+packages/pdf-to-docx/tools/oxv/obj/
+packages/pdf-to-docx/tools/oxv/out/

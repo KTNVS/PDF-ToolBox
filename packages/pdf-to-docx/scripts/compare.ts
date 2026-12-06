@@ -1,7 +1,7 @@
 // Dev harness: node scripts/compare.ts outDir file1.pdf [file2.pdf ...]
 // Converts each PDF, renders the DOCX with LibreOffice, and writes side-by-side PNGs (original | converted).
 // Env: SOFFICE (LibreOffice path), PAGES=1,3 (pages to render), DPI, OVERLAY=1 (red/blue overlay), EMBED=0 (no embedded fonts),
-// FORMAT=odt|pptx|odp (export format instead of DOCX), PRINT=1 (page-image export).
+// FORMAT=odt|pptx|odp (export format instead of DOCX), PRINT=1 (page-image export), TAGS=0 (ignore Tagged PDF structure).
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
@@ -19,7 +19,7 @@ const docxPaths: string[] = [];
 for (const f of files) {
   const name = basename(f).replace(/\.pdf$/i, "").replace(/[^\w-]+/g, "_");
   const t = performance.now();
-  const r = await exportPdf(new Uint8Array(readFileSync(f)), { format, mode: process.env.PRINT ? "print" : "editable", embedFonts: process.env.EMBED !== "0" });
+  const r = await exportPdf(new Uint8Array(readFileSync(f)), { format, mode: process.env.PRINT ? "print" : "editable", embedFonts: process.env.EMBED !== "0", tags: process.env.TAGS !== "0" });
   const p = join(outDir, `${name}.${r.extension}`);
   writeFileSync(p, r.data);
   docxPaths.push(p);

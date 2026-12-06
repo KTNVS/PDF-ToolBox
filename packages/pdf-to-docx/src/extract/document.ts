@@ -3,6 +3,7 @@ import type { DocumentModel, LinkItem, OutlineEntry, PageModel, Rect } from "../
 import { FontLibrary } from "./fonts.ts";
 import { extractGraphics } from "./graphics.ts";
 import type { MuPdf } from "./mupdfLoader.ts";
+import { tagFragments } from "./structure.ts";
 import { extractText, type TextContext } from "./text.ts";
 
 export interface RenderOptions {
@@ -21,11 +22,13 @@ export class PdfSource {
   readonly pageCount: number;
   /** The PDF's embedded fonts, rebuilt for the DOCX; null when fonts aren't embedded. */
   readonly fonts: FontLibrary | null;
+  /** The PDF has a structure tree (Tagged PDF). */
+  readonly tagged: boolean;
   private readonly doc: Document;
   private readonly mupdf: MuPdf;
   private readonly text: TextContext;
 
-  constructor(mupdf: MuPdf, data: Uint8Array, options: { embedFonts?: boolean } = {}) {
+  constructor(mupdf: MuPdf, data: Uint8Array, options: { embedFonts?: boolean; tags?: boolean } = {}) {
     this.mupdf = mupdf;
     this.fonts = options.embedFonts === false ? null : new FontLibrary();
     this.text = { fonts: new Map(), library: this.fonts };
@@ -35,6 +38,8 @@ export class PdfSource {
       throw new Error("The PDF is password protected.");
     }
     this.pageCount = this.doc.countPages();
+    const pdf = this.doc.asPDF();
+    this.tagged = options.tags !== false && !!pdf && pdf.getTrailer().get("Root").get("StructTreeRoot").isDictionary();
   }
 
   close(): void {
@@ -52,6 +57,7 @@ export class PdfSource {
       subject: get("info:Subject"),
       keywords: get("info:Keywords"),
       outline: this.outline(),
+      tagged: this.tagged,
     };
   }
 
@@ -83,6 +89,7 @@ export class PdfSource {
       this.fonts?.scanPage(page);
       const { items, invisibleOrigins, glyphs } = extractGraphics(this.mupdf, page, offset, bounds);
       const fragments = extractText(page, offset, invisibleOrigins, glyphs, this.text);
+      if (this.tagged) tagFragments(page, offset, fragments);
       const model: PageModel = {
         index,
         width: bounds[2] - bounds[0],
@@ -91,6 +98,7 @@ export class PdfSource {
         graphics: items,
         links: this.links(page, offset),
         scale: 1,
+        tagged: this.tagged,
       };
       const longest = Math.max(model.width, model.height);
       return longest > MAX_PAGE ? scalePage(model, MAX_PAGE / longest) : model;

@@ -1,7 +1,7 @@
 import type { GraphicItem, PathItem, Rect } from "../model.ts";
 import type { Box, Rule } from "./graphics.ts";
 import { area, clusterValues, contains, DisjointSet, intersect, median, overlap1 } from "./geom.ts";
-import { lineText, type Line } from "./lines.ts";
+import { dominantTag, lineText, type Line } from "./lines.ts";
 
 export interface EdgeStyle {
   width: number;
@@ -455,4 +455,76 @@ export function detectTables(rules: Rule[], boxes: Box[], lines: Line[], others:
     tables.push({ bbox: [x0, ys[0]!, x1, ys[nR]!], xs, ys, cells: regions });
   }
   return { tables, usedPaths, usedLines };
+}
+
+/**
+ * Tables a tagged PDF declares (Table, TR, TD/TH) among lines no ruled table took: the grid comes
+ * from the tags, its geometry from the text. Rows follow TR; columns start where cells start; a
+ * cell reaching past a column or row boundary spans it. Tables of one row or one column are left
+ * to the text flow.
+ */
+export function taggedTables(lines: Line[]): { tables: TableRegion[]; usedLines: Set<Line> } {
+  const tables: TableRegion[] = [];
+  const usedLines = new Set<Line>();
+  const byTable = new Map<number, Map<number, { lines: Line[]; row: number }>>();
+  for (const l of lines) {
+    const t = dominantTag(l.chars);
+    if (t?.table == null || t.cell == null || t.row == null) continue;
+    let cells = byTable.get(t.table);
+    if (!cells) byTable.set(t.table, (cells = new Map()));
+    let cell = cells.get(t.cell);
+    if (!cell) cells.set(t.cell, (cell = { lines: [], row: t.row }));
+    cell.lines.push(l);
+  }
+  for (const cellMap of byTable.values()) {
+    const cells = [...cellMap.values()].map((c) => {
+      const r = c.lines.map((l) => l.bbox);
+      return { ...c, rect: [Math.min(...r.map((b) => b[0])), Math.min(...r.map((b) => b[1])), Math.max(...r.map((b) => b[2])), Math.max(...r.map((b) => b[3]))] as Rect };
+    });
+    const rowIds = [...new Set(cells.map((c) => c.row))].sort(
+      (a, b) => Math.min(...cells.filter((c) => c.row === a).map((c) => c.rect[1])) - Math.min(...cells.filter((c) => c.row === b).map((c) => c.rect[1])),
+    );
+    const starts = clusterValues(cells.map((c) => c.rect[0]), 3).sort((a, b) => a - b);
+    if (rowIds.length < 2 || starts.length < 2) continue;
+    const col = (x: number) => {
+      let k = 0;
+      while (k + 1 < starts.length && starts[k + 1]! <= x + 3) k++;
+      return k;
+    };
+    // Outer edges clear of the text by more than a cell's padding.
+    const xs = [Math.min(...cells.map((c) => c.rect[0])) - 2];
+    for (let k = 1; k < starts.length; k++) {
+      const before = cells.filter((c) => col(c.rect[0]) === k - 1 && c.rect[2] < starts[k]! + 1).map((c) => c.rect[2]);
+      xs.push(before.length ? (Math.max(...before) + starts[k]!) / 2 : starts[k]! - 3);
+    }
+    xs.push(Math.max(...cells.map((c) => c.rect[2])) + 2);
+    const rowTop = (i: number) => Math.min(...cells.filter((c) => c.row === rowIds[i]).map((c) => c.rect[1]));
+    const rowBottom = (i: number) => Math.max(...cells.filter((c) => c.row === rowIds[i]).map((c) => c.rect[3]));
+    const ys = [rowTop(0) - 1];
+    for (let i = 1; i < rowIds.length; i++) ys.push(Math.max(ys[i - 1]! + 1, (rowBottom(i - 1) + rowTop(i)) / 2));
+    ys.push(rowBottom(rowIds.length - 1) + 1);
+    const regions: CellRegion[] = [];
+    const taken = new Set<string>();
+    for (const c of cells) {
+      const r0 = rowIds.indexOf(c.row);
+      const c0 = col(c.rect[0]);
+      let c1 = c0 + 1;
+      while (c1 < starts.length && c.rect[2] > xs[c1]! + 2) c1++;
+      let r1 = r0 + 1;
+      while (r1 < rowIds.length && c.rect[3] > ys[r1]! + 2 && !cells.some((o) => o !== c && o.row === rowIds[r1] && col(o.rect[0]) < c1 && col(o.rect[0]) >= c0)) r1++;
+      if ([...Array(r1 - r0)].some((_, i) => [...Array(c1 - c0)].some((_, j) => taken.has(`${r0 + i},${c0 + j}`)))) continue;
+      for (let i = r0; i < r1; i++) for (let j = c0; j < c1; j++) taken.add(`${i},${j}`);
+      regions.push({ r0, r1, c0, c1, rect: [xs[c0]!, ys[r0]!, xs[c1]!, ys[r1]!], top: null, bottom: null, left: null, right: null, fill: null, lines: c.lines, align: null });
+    }
+    for (let i = 0; i < rowIds.length; i++) {
+      for (let j = 0; j < starts.length; j++) {
+        if (taken.has(`${i},${j}`)) continue;
+        regions.push({ r0: i, r1: i + 1, c0: j, c1: j + 1, rect: [xs[j]!, ys[i]!, xs[j + 1]!, ys[i + 1]!], top: null, bottom: null, left: null, right: null, fill: null, lines: [], align: null });
+      }
+    }
+    regions.sort((a, b) => a.r0 - b.r0 || a.c0 - b.c0);
+    tables.push({ bbox: [xs[0]!, ys[0]!, xs[xs.length - 1]!, ys[ys.length - 1]!], xs, ys, cells: regions });
+    for (const c of regions) for (const l of c.lines) usedLines.add(l);
+  }
+  return { tables, usedLines };
 }

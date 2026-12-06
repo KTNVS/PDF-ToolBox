@@ -3,7 +3,8 @@
 // LibreOffice and writes outDir/results.json: page counts and the share of the original's text lines that appear
 // unchanged on the same page of the render (or the page either side).
 // node scripts/regress.ts --diff baseDir newDir: what changed between two runs.
-// Env: SOFFICE (LibreOffice path), FORMATS=docx,odt (a subset), TEST_PDFS (folder of test PDFs).
+// Env: SOFFICE (LibreOffice path), FORMATS=docx,odt (a subset), TEST_PDFS (folder of test PDFs),
+// TAGS=0 (ignore the PDF's structure tags), RENDERER=office (DOCX in Word and PPTX in PowerPoint through office-render.ps1; ODT and ODP stay in LibreOffice).
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
@@ -44,16 +45,23 @@ async function run(outDir: string | undefined, files: string[]) {
     const outputs: string[] = [];
     for (const f of files) {
       const name = basename(f).replace(/\.pdf$/i, "").replace(/[^\w-]+/g, "_");
-      const r = await exportPdf(new Uint8Array(readFileSync(f)), { format });
+      const r = await exportPdf(new Uint8Array(readFileSync(f)), { format, tags: process.env.TAGS !== "0" });
       const p = join(dir, `${name}.${r.extension}`);
       writeFileSync(p, r.data);
       outputs.push(p);
     }
+    const office = process.env.RENDERER === "office" && (format === "docx" || format === "pptx");
     const profile = "file:///" + resolve(outDir, `lo-profile-${format}`).split("\\").join("/");
     try {
-      execFileSync(process.env.SOFFICE ?? "soffice", ["--headless", "--norestore", `-env:UserInstallation=${profile}`, "--convert-to", "pdf", "--outdir", dir, ...outputs], { stdio: "pipe" });
+      if (office) {
+        const script = join(dirname(fileURLToPath(import.meta.url)), "office-render.ps1");
+        const log = execFileSync("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, dir, ...outputs], { encoding: "utf8", timeout: 20 * 60_000 });
+        if (log.trim()) console.log(log.trim());
+      } else {
+        execFileSync(process.env.SOFFICE ?? "soffice", ["--headless", "--norestore", `-env:UserInstallation=${profile}`, "--convert-to", "pdf", "--outdir", dir, ...outputs], { stdio: "pipe" });
+      }
     } catch (e) {
-      console.log(`  !! LibreOffice failed for ${format}: ${(e as Error).message.split("\n")[0]}`);
+      console.log(`  !! ${office ? "Office" : "LibreOffice"} failed for ${format}: ${(e as Error).message.split("\n")[0]}`);
     }
     for (const [k, f] of files.entries()) {
       const name = basename(outputs[k]!).replace(/\.\w+$/, "");

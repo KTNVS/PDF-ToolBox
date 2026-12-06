@@ -26,6 +26,7 @@ new Blob([docx], { type: DOCX_MIME });
    - structured text: characters with font, size, colour and position
    - a custom device for vector paths, images, clips, shadings and invisible (OCR) text
    - links, metadata and the outline
+   - for a tagged PDF (one with a structure tree), each character's place in it: `extract/structure.ts` reads mupdf's structured text with its structure elements and tags every character with its block element (P, H1-H6, list label or body, table cell, caption), list item and depth, table row and cell, and figure
 
    Everything goes into `PageModel` (`src/model.ts`), in points with a top-left origin. Pages over 22 in are scaled down to Word's limit.
 
@@ -74,6 +75,18 @@ Vertical placement uses exact line spacing. A line box of height L puts its base
 
 A run is `{ text }` plus only what differs from `defaults`: `font`, `size`, `bold`, `italic`, `underline`, `strike`, `smallCaps`, `script` (`"super"` / `"sub"`), `color`, `link`.
 
+## Tagged PDFs
+
+Word, PowerPoint, Chrome, InDesign and LibreOffice usually export tagged PDFs; LaTeX and scanners usually don't. Where tags exist, they replace guesses:
+
+- Headings: when the PDF tags any heading, exactly the tagged ones are headings, at their tagged levels (Title on top).
+- Paragraphs: lines of two different block elements are never joined, and inside one element a line starting with a number or amount doesn't start a new paragraph. Text of two elements on one baseline (two table cells) stays apart. PowerPoint tags each line broken by hand as an element of its own, so those lines become paragraphs of one line each, set at the original line pitch.
+- Lists: a tagged label is a list marker however close it sits to its text, and a list item's further paragraphs don't end the list.
+- Tables: Table, TR and TD/TH make a table even without any rules; TH marks the header row.
+- Figures: text tagged inside a Figure (its labels, captions aside) goes into the drawing, and text tagged outside any figure is never pulled into one.
+
+Text the tags leave out (artifacts) and pages without tags fall back to the layout analysis. `tags: false` ignores the tags.
+
 ## Known limits
 
 - Fonts are embedded only where the PDF embeds a usable program. Type 3 fonts (Chrome writes OpenType CFF and variable fonts this way), fonts the PDF doesn't embed and fonts whose licence forbids editable embedding fall back to Office fonts. The embedded fonts are subsets: characters the PDF never used fall back to another font when typed. Hinting is dropped. Ligature glyphs are not kept, so "fi" is drawn as two letters.
@@ -101,6 +114,7 @@ node scripts/compare.ts outDir a.pdf b.pdf ...     # convert, render the DOCX wi
 OVERLAY=1 DPI=100 node scripts/compare.ts ...      # also write red/blue overlays of original vs converted
 EMBED=0 node scripts/compare.ts ...                # the same without embedded fonts
 FORMAT=odt node scripts/compare.ts ...             # the same for ODT, PPTX or ODP (one slide per page); PRINT=1 for page images
+TAGS=0 node scripts/compare.ts ...                 # ignore a tagged PDF's structure (also for regress.ts and debug-paras.ts)
 node scripts/dump.ts file.pdf [page]               # print the extracted page model
 node scripts/debug-paras.ts file.pdf page          # print the laid-out paragraphs and tables
 node scripts/debug-tables.ts file.pdf page         # print detected table grids
@@ -111,6 +125,7 @@ node scripts/debug-fonts.ts file.pdf [outDir]      # fonts to embed; with outDir
 node scripts/extract-pages.ts in.pdf out.pdf 3,5   # pull pages into a test file
 node scripts/regress.ts outDir [a.pdf ...]          # every test PDF to DOCX, ODT, PPTX and ODP, rendered and scored (pages, lines kept)
 node scripts/regress.ts --diff baseDir newDir      # what changed between two runs
+RENDERER=office node scripts/regress.ts ...        # DOCX in Word, PPTX in PowerPoint (office-render.ps1; unlicensed Office works)
 ```
 
-`compare.ts` and `regress.ts` need LibreOffice. Set `SOFFICE` to its `soffice.exe` if it isn't at the default path. LibreOffice only approximates Word. To check what Word will accept, validate output with the Open XML SDK validator.
+`compare.ts` and `regress.ts` need LibreOffice. Set `SOFFICE` to its `soffice.exe` if it isn't at the default path. LibreOffice only approximates Word. To check what Word will accept, validate output with the Open XML SDK validator in `tools/oxv` (`dotnet build -c Release -o out` there, then `out/oxv.exe file.docx`).

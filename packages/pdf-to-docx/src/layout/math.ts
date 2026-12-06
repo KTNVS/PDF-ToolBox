@@ -60,8 +60,10 @@ export function isMathChar(c: StyledChar): boolean {
  * so their origin is not a baseline. They get no baseline of their own and sit on the row's.
  */
 const hangs = (c: StyledChar) => c.font.tex === "ex" || isRadical(c);
-const charTop = (c: StyledChar) => (hangs(c) ? c.oy - 0.1 * c.size : c.oy - 0.72 * c.size);
-const charBottom = (c: StyledChar) => (hangs(c) ? c.oy + 1.25 * c.size : c.oy + 0.22 * c.size);
+/** Wide accents (extension-font hats and tildes) sit above their origin instead. */
+const wideAccent = (c: StyledChar) => c.font.tex === "ex" && isCombining(c.c);
+const charTop = (c: StyledChar) => (wideAccent(c) ? c.oy - 0.75 * c.size : hangs(c) ? c.oy - 0.1 * c.size : c.oy - 0.72 * c.size);
+const charBottom = (c: StyledChar) => (wideAccent(c) ? c.oy : hangs(c) ? c.oy + 1.25 * c.size : c.oy + 0.22 * c.size);
 const charBaseline = (c: StyledChar) => (hangs(c) ? NaN : c.oy);
 
 function accentChar(c: StyledChar): string | null {

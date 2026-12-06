@@ -508,11 +508,12 @@ export function layoutDocument(mupdf: MuPdf, src: PdfSource, indices: number[], 
     // A figure above all the page's text is placed on the page and the first paragraph's space
     // before keeps it clear. On a page that continues the last one, the reader may drop that space
     // or push the paragraph down with overflow, and the figure would cover text. There the space
-    // becomes an empty line that holds the figure, so they move together.
+    // becomes an empty line that holds the figure, so they move together. The same goes for any
+    // drawing inside that space, such as the top rule of a boxed algorithm.
     let topFigure = false;
     for (const d of anchored) {
       const overText = flowRects.some((r) => overlapArea(r, d.bbox) > area(r) * 0.3 && area(intersect(r, d.bbox)) > 0);
-      if (place(d, overText && area(d.bbox) > 0) && d.bbox[3] - d.bbox[1] > 3 * bodyLine) topFigure = true;
+      if (place(d, overText && area(d.bbox) > 0) && (d.bbox[3] - d.bbox[1] > 3 * bodyLine || d.bbox[1] > m.top + 1)) topFigure = true;
     }
     const first = blocks[0];
     if (topFigure && prev && prev.size === out.size && !joined && !out.breakBefore && first?.type === "p" && first.spaceBefore > 0) {
@@ -522,6 +523,8 @@ export function layoutDocument(mupdf: MuPdf, src: PdfSource, indices: number[], 
       for (const i of first.inlines) {
         if (i.type !== "drawing" || i.drawing.placement.kind !== "anchor") continue;
         const pl = i.drawing.placement;
+        // Drawings above the text area (a rule under the running header) stay on the page.
+        if (pl.yFrom === "page" && pl.y < m.top) continue;
         if (pl.yFrom === "page") i.drawing.placement = { ...pl, yFrom: "paragraph", y: pl.y - m.top };
         spacer.inlines.push(i);
       }

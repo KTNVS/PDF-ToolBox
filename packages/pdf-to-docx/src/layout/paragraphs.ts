@@ -40,7 +40,7 @@ export interface FlowContext {
   pageLevel?: boolean;
   /** Top and bottom of the page's text area (page level only). */
   pageArea?: [number, number];
-  /** Word-layout top of each main-flow paragraph, for anchoring drawings near it. */
+  /** PDF top of each main-flow paragraph's first line, for anchoring drawings near it. */
   tops?: Map<Paragraph, number>;
   /** Baselines shared by lines in side-by-side columns: each such line is a row of its own. */
   rowBaselines?: number[];
@@ -425,6 +425,8 @@ export interface BuiltParagraph {
   /** Word layout: top of the first line box and bottom of the last. */
   top: number;
   bottom: number;
+  /** Top of the first line box on the PDF page (`top` drifts below it when the layout above ran taller). */
+  pdfTop: number;
   /** Top of the first line's text when maths above it raised `top` (Word grows that line; slides don't). */
   textTop?: number;
   /** A display equation's number, set at the right margin: (1), (2.3)... */
@@ -773,7 +775,7 @@ export function buildParagraph(lines: Line[], c: Container, cursor: number, ctx:
     lastLine: lines[lines.length - 1]!,
     tag: dominantTag(textChars),
   });
-  return { paragraph: p, top: wordTop, bottom, textTop: hasMath ? boxTop(first, lh) : undefined };
+  return { paragraph: p, top: wordTop, bottom, pdfTop: top, textTop: hasMath ? boxTop(first, lh) : undefined };
 }
 
 /** Joins adjacent text runs with identical style. */
@@ -812,7 +814,7 @@ function buildDisplayMath(line: Line, c: Container, cursor: number, ctx: FlowCon
     else p.indentRight = -2 * shift;
   }
   ctx.meta.set(p, { size: line.size, bold: false, chars: chars.length, lines: 1, list: null, firstLine: line, lastLine: line });
-  const built: BuiltParagraph = { paragraph: p, top: cursor + p.spaceBefore, bottom: cursor + p.spaceBefore + (bottom - top) };
+  const built: BuiltParagraph = { paragraph: p, top: cursor + p.spaceBefore, bottom: cursor + p.spaceBefore + (bottom - top), pdfTop: top };
   if (eq) built.equationNumber = charsToInlines(eq.number, { ...ctx.run, baseline: line.baseline, justified: false });
   return built;
 }

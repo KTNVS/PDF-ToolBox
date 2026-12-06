@@ -146,7 +146,7 @@ export function layoutFlow(items: FlowItem[], c: Container, cursor: number, ctx:
           built.push(b.paragraph);
           unitBlocks.push(b.paragraph);
         }
-        ctx.tops?.set(b.paragraph, b.top);
+        ctx.tops?.set(b.paragraph, b.pdfTop);
         y = b.bottom;
       }
       assignLists(built, ctx.meta, ctx.lists, ctx.run.fallbackFont);

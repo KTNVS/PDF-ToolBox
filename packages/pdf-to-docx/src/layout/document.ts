@@ -435,10 +435,12 @@ export function layoutDocument(mupdf: MuPdf, src: PdfSource, indices: number[], 
     ];
     const tops = new Map<Paragraph, number>();
     const { blocks, cursor } = layoutFlow(items, c, m.top, { ...flowCtx, pageLevel: true, tops, pageArea: [m.top, H - m.bottom] });
+    // Footnotes take the foot of the page: text that runs down to them ran to the foot.
+    const noteTop = Math.min(H - m.bottom, ...a.notes.flatMap((n) => n.lines.map((l) => l.bbox[1])));
     const out: PageOut = {
       blocks,
       end: cursor,
-      limit: H - m.bottom,
+      limit: noteTop,
       pi,
       size: sizeKey(a.page),
       hdr: header ? (header.perPage[pi]!.length ? headerId : emptyPart("header")) : null,

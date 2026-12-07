@@ -173,6 +173,7 @@ export function extractText(page: Page, offset: Point, invisibleOrigins: Set<str
         else if (c.codePointAt(0)! < 0x20) c = "�";
         const [x0, y0, x1, y1] = quadBox(quad as unknown as number[]);
         const ch: Char = { c, x0: x0 - dx, y0: y0 - dy, x1: x1 - dx, y1: y1 - dy, ox: origin[0] - dx, oy: origin[1] - dy };
+        if (c === " " && !glyphs.has(glyphKey(font.getName(), origin[0], origin[1]))) ch.gap = true;
         totalChars++;
         if (invisibleOrigins.size > 0 && invisibleOrigins.has(`${Math.round(origin[0])},${Math.round(origin[1])}`)) {
           invisibleChars++;

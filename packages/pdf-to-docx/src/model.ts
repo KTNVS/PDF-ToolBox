@@ -62,6 +62,8 @@ export interface Char {
   oy: number;
   /** A lowercase letter drawn as a small capital. */
   smallCaps?: boolean;
+  /** A space mupdf inserted for a gap between glyphs: nothing was drawn (it takes the previous glyph's font and box). */
+  gap?: boolean;
   /** Where the character sits in a Tagged PDF's logical structure. */
   tag?: TagRef;
 }

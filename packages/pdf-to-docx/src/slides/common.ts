@@ -92,6 +92,15 @@ export function mathText(nodes: MathNode[]): string {
       case "d":
         out += n.beg + mathText(n.e) + n.end;
         break;
+      // Grids read row by row: cells apart, rows separated by semicolons (aligned rows by line breaks).
+      case "m":
+        out += n.rows.map((r) => r.map((c) => mathText(c)).join(" ")).join("; ");
+        break;
+      case "eqArr":
+        out += n.rows.map((r) => r.map((piece) => mathText(piece)).join(" ")).join("\n");
+        break;
+      case "phant":
+        break;
       case "bar": {
         const mark = String.fromCharCode(n.top ? 0x305 : 0x332);
         out += [...mathText(n.e)].map((c) => c + mark).join("");

@@ -53,7 +53,13 @@ export type MathNode =
   | { k: "acc"; chr: string; e: MathNode[] }
   | { k: "nary"; chr: string; sub: MathNode[] | null; sup: MathNode[] | null; e: MathNode[]; limits: "undOvr" | "subSup" }
   | { k: "d"; beg: string; end: string; e: MathNode[] }
-  | { k: "bar"; top: boolean; e: MathNode[] };
+  | { k: "bar"; top: boolean; e: MathNode[] }
+  /** A grid (matrix, cases): rows of cells, every row as long; `jc` aligns the cells of every column. */
+  | { k: "m"; rows: MathNode[][][]; jc: "left" | "center" | "right" }
+  /** Rows aligned with each other (align, eqnarray): each row's pieces, split where it aligns with the others. */
+  | { k: "eqArr"; rows: MathNode[][][] }
+  /** Invisible content of no width that only lends its height (lines numbers up with the rows they belong to). */
+  | { k: "phant"; e: MathNode[] };
 
 export type Inline =
   | { type: "text"; text: string; style: RunStyle }
@@ -75,6 +81,8 @@ export type Inline =
       display: boolean;
       size: number;
       color: string;
+      /** Where display maths sits in its paragraph: centred unless set (the right-aligned numbers of aligned rows). */
+      jc?: "left" | "right";
       /** Where the equation is drawn on its PDF page (x0, y0, x1, y1), for writers that show it as an image. */
       box?: [number, number, number, number];
       /** Slides: a picture of the equation at its place on the slide, for writers that show it instead of the text. */

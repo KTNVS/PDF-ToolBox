@@ -3,7 +3,7 @@ import { assignLists } from "./lists.ts";
 import type { Rect } from "../model.ts";
 import { median, unionAll } from "./geom.ts";
 import { dominantTag, type Line } from "./lines.ts";
-import { buildParagraph, groupParagraphs, mergeRows, type Container, type FlowContext } from "./paragraphs.ts";
+import { alignedBlock, buildAlignedMath, buildParagraph, groupParagraphs, mergeRows, type Container, type FlowContext } from "./paragraphs.ts";
 import { clearOfFloats, findFloat, type Float } from "./floats.ts";
 import { xGaps, yGaps, type CellRegion, type EdgeStyle, type TableRegion } from "./tables.ts";
 
@@ -158,8 +158,11 @@ export function layoutFlow(items: FlowItem[], c: Container, cursor: number, ctx:
       const built: Paragraph[] = [];
       const unitBlocks: Block[] = [];
       const paras = groupParagraphs(rows, c, ctx.lineRatio, ctx.rowBaselines);
-      for (const [pi, para] of paras.entries()) {
-        const b = buildParagraph(para, c, y, ctx, paras[pi + 1]?.[0]);
+      for (let pi = 0; pi < paras.length; pi++) {
+        // Display rows aligned with each other are one equation.
+        const block = alignedBlock(paras, pi, c);
+        const b = block ? buildAlignedMath(paras.slice(pi, pi + block.count).flat(), block.x, c, y, ctx) : buildParagraph(paras[pi]!, c, y, ctx, paras[pi + 1]?.[0]);
+        if (block) pi += block.count - 1;
         if (b.equationNumber) unitBlocks.push(numberedEquation(b.paragraph, b.equationNumber, c, ctx));
         else {
           built.push(b.paragraph);

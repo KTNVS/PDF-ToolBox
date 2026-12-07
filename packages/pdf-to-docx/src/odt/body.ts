@@ -306,7 +306,7 @@ export function paragraphXml(p: Paragraph, ctx: OdtContext, opts: BlockOptions =
   for (const i of p.inlines) if (i.type === "break" && i.kind !== "line") breakAfter = i.kind;
   // Display maths fills its own paragraph, centred like Word's equation paragraphs.
   const visible = p.inlines.filter((i) => !(i.type === "text" && !i.text.trim()) && i.type !== "bookmark" && i.type !== "drawing");
-  const centre = visible.length > 0 && visible.every((i) => i.type === "math" && i.display);
+  const centre = visible.length > 0 && visible.every((i) => i.type === "math" && i.display && !i.jc);
   const style = paragraphStyle(p, ctx, opts, { breakAfter, centre });
   const body = inlinesXml(p.inlines, ctx, new TextState());
   // Headings in text shapes stay plain paragraphs: they aren't part of the outline.

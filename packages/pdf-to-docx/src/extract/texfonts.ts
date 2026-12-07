@@ -94,12 +94,24 @@ const BB: Record<string, string> = { C: "ℂ", H: "ℍ", N: "ℕ", P: "ℙ", Q: 
 const OML_FIX: Record<string, string> = { "\u01eb": "\u03f5", "\u00b5": "\u03bc" };
 
 /**
+ * Delimiter pieces mupdf reports by their Adobe glyph names' private-use code points
+ * (bracketlefttp → U+F8EE): the Unicode bracket pieces they are.
+ */
+const PIECES: Record<number, string> = {
+  0xf8eb: "⎛", 0xf8ec: "⎜", 0xf8ed: "⎝", 0xf8f6: "⎞", 0xf8f7: "⎟", 0xf8f8: "⎠",
+  0xf8ee: "⎡", 0xf8ef: "⎢", 0xf8f0: "⎣", 0xf8f9: "⎤", 0xf8fa: "⎥", 0xf8fb: "⎦",
+  0xf8f1: "⎧", 0xf8f2: "⎨", 0xf8f3: "⎩", 0xf8f4: "⎪", 0xf8fc: "⎫", 0xf8fd: "⎬", 0xf8fe: "⎭",
+  0xf8e6: "⏐", 0xf8f5: "⎮",
+};
+
+/**
  * Maps a character mupdf reported for a TeX font. `c` is either proper Unicode (mupdf knew the glyph)
  * or the raw code (it didn't). Codes that can't be real for the font are translated.
  */
 export function remapTexChar(kind: TexKind, c: string): string {
   const cp = c.codePointAt(0)!;
   if (kind === "mi" && OML_FIX[c]) return OML_FIX[c];
+  if (kind === "ex" && PIECES[cp]) return PIECES[cp];
   if (c === " " || cp > 0x7f) return c;
   switch (kind) {
     case "ex":

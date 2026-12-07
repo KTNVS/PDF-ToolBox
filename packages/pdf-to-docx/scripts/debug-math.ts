@@ -19,6 +19,9 @@ const m = (ns: MathNode[]): string => ns.map((n) => {
     case "nary": return `${n.chr}_{${n.sub ? m(n.sub) : ""}}^{${n.sup ? m(n.sup) : ""}}[${m(n.e)}]`;
     case "d": return `${n.beg}${m(n.e)}${n.end}`;
     case "bar": return `bar(${m(n.e)})`;
+    case "m": return `matrix[${n.rows.map((r) => r.map(m).join(" & ")).join(" ; ")}]`;
+    case "eqArr": return `aligned{${n.rows.map((r) => r.map(m).join(" &")).join(" \\\\ ")}}`;
+    case "phant": return `phantom(${m(n.e)})`;
   }
 }).join("");
 const walk = (xs: Inline[]) => xs.forEach((i) => { if (i.type === "math") console.log(i.display ? "DISPLAY" : "inline ", m(i.nodes)); if (i.type === "link") walk(i.children); });

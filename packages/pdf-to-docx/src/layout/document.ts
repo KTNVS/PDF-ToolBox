@@ -781,7 +781,10 @@ export function layoutDocument(mupdf: MuPdf, src: PdfSource, indices: number[], 
       const lines = n.lines.map((l, i) => (i === 0 ? { ...l, chars: l.chars.filter((ch) => !markSet.has(ch)) } : l));
       const items: FlowItem[] = lines.map((line) => ({ kind: "line", line, bbox: line.bbox }));
       const top = Math.min(...lines.map((l) => l.bbox[1]));
-      const { blocks } = layoutFlow(items, c, top, flowCtx);
+      // A note in the right column of two is laid out in its column (Word sets notes full width).
+      const x0 = Math.min(...lines.map((l) => l.bbox[0]));
+      const own = x0 > c.x0 + 0.25 * (c.x1 - c.x0) ? { x0: x0 - 1, x1: Math.max(...lines.map((l) => l.bbox[2])) + 2 } : c;
+      const { blocks } = layoutFlow(items, own, top, flowCtx);
       const paras = blocks.filter((b): b is Paragraph => b.type === "p");
       if (paras.length === 0) continue;
       paras[0]!.spaceBefore = 0;

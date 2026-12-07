@@ -84,7 +84,7 @@ function runXml(inline: Inline, ctx: PartContext, d: Defaults): string {
     }
     case "math": {
       const style = { size: inline.size, color: inline.color, defaultColor: d.color };
-      return inline.display ? oMathParaXml(inline.nodes, style, "center") : oMathXml(inline.nodes, style);
+      return inline.display ? oMathParaXml(inline.nodes, style, inline.jc ?? "center") : oMathXml(inline.nodes, style);
     }
   }
 }

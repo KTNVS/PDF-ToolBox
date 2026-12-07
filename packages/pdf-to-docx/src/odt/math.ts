@@ -44,6 +44,12 @@ function runTokens(n: Extract<MathNode, { k: "r" }>): Token[] {
   const chars = [...n.text].map((c) => (c === "\\" ? "∖" : c));
   for (let i = 0; i < chars.length; ) {
     const c = chars[i]!;
+    // Wide spaces (between the items of a matrix cell) are kept; other spacing is the reader's.
+    if (c === " " || c === " ") {
+      out.push({ xml: `<mspace width="${c === " " ? "1em" : "0.33em"}"/>`, kind: "x", ch: "" });
+      i++;
+      continue;
+    }
     if (/\s/.test(c)) {
       i++;
       continue;
@@ -147,7 +153,37 @@ function node(n: MathNode): string {
     }
     case "bar":
       return n.top ? `<mover accent="true">${row(n.e)}<mo>¯</mo></mover>` : `<munder accentunder="true">${row(n.e)}<mo>_</mo></munder>`;
+    case "m": {
+      const cols = Math.max(1, ...n.rows.map((r) => r.length));
+      const rows = n.rows.map((r) => `<mtr>${Array.from({ length: cols }, (_, k) => `<mtd>${cellRow(r[k])}</mtd>`).join("")}</mtr>`);
+      return `<mtable columnalign="${n.jc}">${rows.join("")}</mtable>`;
+    }
+    case "eqArr": {
+      // LibreOffice centres every column whatever columnalign says, so the sign each row aligns at
+      // gets a column of its own: the signs line up, the sides centre beside them.
+      const split = n.rows.map((r) => r.flatMap((piece, k) => (k === 0 ? [piece] : signFirst(piece))));
+      const cols = Math.max(1, ...split.map((r) => r.length));
+      const align = Array.from({ length: cols }, (_, k) => (k === 0 ? "right" : k % 2 === 1 ? "center" : "left")).join(" ");
+      const rows = split.map((r) => `<mtr>${Array.from({ length: cols }, (_, k) => `<mtd>${cellRow(r[k])}</mtd>`).join("")}</mtr>`);
+      return `<mtable columnalign="${align}">${rows.join("")}</mtable>`;
+    }
+    case "phant":
+      return `<mphantom>${row(n.e)}</mphantom>`;
   }
+}
+
+/** A piece of an aligned row split after the sign it starts with (=, ≤...): [sign, the rest]. */
+function signFirst(piece: MathNode[]): MathNode[][] {
+  const [first, ...rest] = piece;
+  if (first?.k !== "r" || !first.text) return [[], piece];
+  const [sign, ...more] = [...first.text];
+  const after = more.join("");
+  return [[{ ...first, text: sign! }], after ? [{ ...first, text: after }, ...rest] : rest];
+}
+
+/** A table cell; an empty one holds a space (LibreOffice marks an empty one as an error). */
+function cellRow(nodes: MathNode[] | undefined): string {
+  return nodes && nodes.length ? row(nodes) : "<mtext> </mtext>";
 }
 
 /** A formula object's content.xml. */
@@ -173,27 +209,47 @@ export function mathSettings(size: number): string {
   );
 }
 
-/** Rough size of an equation, for its frame before the reader lays it out (LibreOffice resizes it). */
-export function mathExtent(nodes: MathNode[], size: number): { width: number; height: number; depth: number } {
+/**
+ * Characters across and levels of fractions down (each about 0.9 em). A grid is as wide as its
+ * columns and as tall as its rows; a phantom has no width.
+ */
+function measure(ns: MathNode[] | null, depth: number): { chars: number; levels: number } {
   let chars = 0;
-  let levels = 0;
-  const walk = (ns: MathNode[] | null, depth: number) => {
-    for (const n of ns ?? []) {
-      if (n.k === "r") chars += [...n.text].length;
-      else if (n.k === "f") {
-        levels = Math.max(levels, depth + 1);
-        walk(n.num, depth + 1);
-        walk(n.den, depth + 1);
-      } else {
-        chars += 1;
-        for (const k of ["e", "sub", "sup", "deg", "num", "den"] as const) {
-          const v = (n as Record<string, unknown>)[k];
-          if (Array.isArray(v)) walk(v as MathNode[], depth);
-        }
+  let levels = depth;
+  for (const n of ns ?? []) {
+    if (n.k === "r") chars += [...n.text].length;
+    else if (n.k === "f") {
+      const num = measure(n.num, depth + 1);
+      const den = measure(n.den, depth + 1);
+      chars += num.chars + den.chars;
+      levels = Math.max(levels, num.levels, den.levels);
+    } else if (n.k === "m" || n.k === "eqArr") {
+      const rows = n.rows.map((r) => r.map((cell) => measure(cell, 0)));
+      const cols = Math.max(1, ...rows.map((r) => r.length));
+      const widths = Array.from({ length: cols }, (_, k) => Math.max(0, ...rows.map((r) => r[k]?.chars ?? 0)));
+      chars += n.k === "m" ? widths.reduce((a, b) => a + b, 0) + cols : Math.max(...rows.map((r) => r.reduce((a, c) => a + c.chars, 0)));
+      // Rows of 1.25 em, each taller by its fractions, 0.25 em apart.
+      const height = rows.reduce((h, r) => h + 1.25 + 0.9 * Math.max(0, ...r.map((c) => c.levels)), 0) + 0.25 * (rows.length - 1);
+      levels = Math.max(levels, depth + (height - 1.25) / 0.9);
+    } else if (n.k === "phant") {
+      levels = Math.max(levels, measure(n.e, depth).levels);
+    } else {
+      chars += 1;
+      for (const k of ["e", "sub", "sup", "deg", "num", "den"] as const) {
+        const v = (n as Record<string, unknown>)[k];
+        if (!Array.isArray(v)) continue;
+        const m = measure(v as MathNode[], depth);
+        chars += m.chars;
+        levels = Math.max(levels, m.levels);
       }
     }
-  };
-  walk(nodes, 0);
+  }
+  return { chars, levels };
+}
+
+/** Rough size of an equation, for its frame before the reader lays it out (LibreOffice resizes it). */
+export function mathExtent(nodes: MathNode[], size: number): { width: number; height: number; depth: number } {
+  const { chars, levels } = measure(nodes, 0);
   const height = size * (1.25 + levels * 0.9);
   return { width: Math.max(size * 0.6, chars * size * 0.55), height, depth: size * 0.3 + levels * size * 0.45 };
 }

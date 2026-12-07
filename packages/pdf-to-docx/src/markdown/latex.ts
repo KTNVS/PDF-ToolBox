@@ -50,7 +50,7 @@ const SYMBOLS: Record<string, string> = {
   // Delimiters and characters special to LaTeX
   "{": "\\{", "}": "\\}", "⟨": "\\langle", "⟩": "\\rangle", "⌊": "\\lfloor", "⌋": "\\rfloor", "⌈": "\\lceil",
   "⌉": "\\rceil", "‖": "\\|", "\\": "\\backslash", "#": "\\#", $: "\\$", "%": "\\%", "&": "\\&", _: "\\_",
-  "^": "\\wedge", "~": "\\sim", " ": "\\,", " ": "\\enspace", " ": "\\quad", " ": "~",
+  "^": "\\wedge", "~": "\\sim", " ": "\\,", " ": "\\enspace", " ": "\\quad", " ": "~", "\u2004": "\\;",
 };
 
 /** Upright multi-letter names that have their own operator command. */
@@ -171,7 +171,8 @@ function runText(n: Extract<MathNode, { k: "r" }>): string {
       pieces.push(`\\not${/^[A-Za-z]/.test(prev) ? " " : ""}${prev}`);
       continue;
     }
-    if (/\s/.test(ch)) continue;
+    // Wide spaces (between the items of a matrix cell) are kept; other spacing is the reader's.
+    if (/\s/.test(ch) && ch !== " " && ch !== " ") continue;
     if (cmd && styled(ch)) {
       letters += ch;
       continue;
@@ -234,11 +235,30 @@ function node(n: MathNode): string {
       const body = nodes(n.e);
       return body ? `${s} ${body}` : s;
     }
-    case "d":
+    case "d": {
+      // A grid in brackets is a matrix environment; a left brace alone, cases.
+      const grid = n.e.length === 1 && n.e[0]!.k === "m" ? n.e[0]! : null;
+      const env = grid ? MATRIX_ENVS[n.beg + n.end] : undefined;
+      if (grid && env) return gridLatex(grid, env);
       return `${delim(n.beg, "left")}${nodes(n.e)}${delim(n.end, "right")}`;
+    }
     case "bar":
       return n.top ? `\\overline{${nodes(n.e)}}` : `\\underline{${nodes(n.e)}}`;
+    case "m":
+      return gridLatex(n, "matrix");
+    case "eqArr":
+      return `\\begin{aligned}${n.rows.map((r) => r.map((piece) => nodes(piece)).join(" & ")).join(" \\\\ ")}\\end{aligned}`;
+    case "phant":
+      return `\\vphantom{${nodes(n.e)}}`;
   }
+}
+
+/** Matrix environments by their delimiters (amsmath); a left brace alone is cases. */
+const MATRIX_ENVS: Record<string, string> = { "()": "pmatrix", "[]": "bmatrix", "{}": "Bmatrix", "||": "vmatrix", "‖‖": "Vmatrix", "{": "cases" };
+
+function gridLatex(m: Extract<MathNode, { k: "m" }>, env: string): string {
+  const rows = m.rows.map((r) => r.map((c) => nodes(c)).join(" & ")).join(" \\\\ ");
+  return `\\begin{${env}}${rows}\\end{${env}}`;
 }
 
 function nodes(ns: MathNode[]): string {

@@ -1,4 +1,4 @@
-import type { Inline, ListDef, Paragraph, TabStop } from "../doc.ts";
+import type { Inline, ListDef, MathNode, Paragraph, TabStop } from "../doc.ts";
 import type { TagRef } from "../model.ts";
 import { median } from "./geom.ts";
 import { dominantTag, isBulletChar, isSymbolBullet, lineText, MARKER_RE, mergeChars, type Line, type StyledChar } from "./lines.ts";
@@ -536,6 +536,7 @@ export function isDisplayMath(line: Line, c: Container, gaps?: { above: number; 
 /** Splits characters into plain text and maths stretches; only structured maths becomes an equation. */
 function mathPieces(chars: StyledChar[], baseline: number): { math: boolean; chars: StyledChar[] }[] {
   const out: { math: boolean; chars: StyledChar[] }[] = [];
+
   // Symbols of TeX text fonts join maths next to them (digits, brackets, Greek capitals, operators).
   const mathy = (ch: StyledChar) => !ch.footnote && !ch.footnoteRest && (isMathChar(ch) || ((ch.font.tex === "tx" || ch.font.tex === "t1") && !/[A-Za-z]/.test(ch.c) && ch.c.trim() !== ""));
   // Words of the text font set small as scripts continue the maths they follow: 	ext{model} in
@@ -904,5 +905,108 @@ function buildDisplayMath(line: Line, c: Container, cursor: number, ctx: FlowCon
   ctx.meta.set(p, { size: line.size, bold: false, chars: chars.length, lines: 1, list: null, firstLine: line, lastLine: line });
   const built: BuiltParagraph = { paragraph: p, top: cursor + p.spaceBefore, bottom: cursor + p.spaceBefore + (bottom - top), pdfTop: top };
   if (eq) built.equationNumber = charsToInlines(eq.number, { ...ctx.run, baseline: line.baseline, justified: false });
+  return built;
+}
+
+/** Relations a block of display rows can align at (align, eqnarray). */
+const ALIGN_AT = "=<>≤≥≠≈∼≃≡≅∝∈∉∋⊂⊃⊆⊇→←↔⇒⇐⇔↦≜≔≪≫≺≻⪯⪰⊢";
+
+/** A display line's body, its number, and where its relation signs start (not in scripts or structures). */
+function alignRow(line: Line, c: Container): { chars: StyledChar[]; number: StyledChar[] | null; at: number[] } {
+  let chars = trimmed(line);
+  const eq = equationNumber(chars, c);
+  if (eq) chars = eq.body;
+  const at = chars.filter((ch) => !ch.math && ALIGN_AT.includes(ch.c) && ch.size > 0.85 * line.size && Math.abs(ch.oy - line.baseline) < 0.15 * ch.size).map((ch) => ch.x0);
+  return { chars, number: eq?.number ?? null, at };
+}
+
+/** A line holding only an equation number at the right margin. */
+function numberOnly(line: Line, c: Container): boolean {
+  const t = trimmed(line);
+  return t.length > 0 && EQ_NUMBER_RE.test(t.map((ch) => ch.c).join("").trim()) && c.x1 - t[t.length - 1]!.x1 < 6 * line.size;
+}
+
+/**
+ * Display lines one under the next with a relation sign at one place, as `align` and `eqnarray`
+ * set them: rows of one equation aligned there. A number alone between two rows (one number for
+ * the block) is part of it. Returns how many of the paragraphs from `start` the block takes and
+ * where its rows align, or null.
+ */
+export function alignedBlock(paras: Line[][], start: number, c: Container): { count: number; x: number } | null {
+  let xs: number[] | null = null;
+  let rows = 0;
+  let end = start;
+  let prev: Line | null = null;
+  for (let k = start; k < paras.length; k++) {
+    const p = paras[k]!;
+    if (p.length !== 1) break;
+    const line = p[0]!;
+    if (prev && numberOnly(line, c)) continue;
+    if (!isDisplayMath(line, c)) break;
+    if (prev && line.bbox[1] - prev.bbox[3] > 1.2 * line.size) break;
+    const own = alignRow(line, c).at;
+    const common: number[] = xs === null ? own : xs.filter((x) => own.some((y) => Math.abs(x - y) < 1));
+    if (common.length === 0) break;
+    xs = common;
+    rows++;
+    prev = line;
+    end = k + 1;
+  }
+  if (rows < 2 || !xs) return null;
+  // Rows that all start where the first does are lines set flush left, whose signs line up only
+  // because their left sides match (2n² = (2k)² over 2n² = 4k²).
+  const lefts = paras.slice(start, end).map((p) => alignRow(p[0]!, c).chars.find((ch) => ch.c.trim())?.x0 ?? p[0]!.bbox[0]);
+  if (lefts.every((x) => Math.abs(x - lefts[0]!) < 1)) return null;
+  return { count: end - start, x: Math.min(...xs) };
+}
+
+/**
+ * An aligned block as one display equation: an equation array whose rows align where the PDF's
+ * do. Numbers on the rows stand at the right margin beside their rows (an array of invisible
+ * copies of the rows, each with its number, lines them up); a number alone between rows numbers
+ * the whole block.
+ */
+export function buildAlignedMath(lines: Line[], x: number, c: Container, cursor: number, ctx: FlowContext): BuiltParagraph {
+  const p = ctx.emptyParagraph();
+  const rows = lines.filter((l) => !numberOnly(l, c));
+  const lone = lines.find((l) => numberOnly(l, c));
+  const parts = rows.map((l) => ({ line: l, ...alignRow(l, c) }));
+  const nodes = parts.map((r) => {
+    const before = r.chars.filter((ch) => ch.x0 < x - 0.5);
+    const after = r.chars.filter((ch) => ch.x0 >= x - 0.5);
+    return [mathFromChars(before, r.line.baseline), mathFromChars(after, r.line.baseline)];
+  });
+  const all = parts.flatMap((r) => r.chars);
+  const lead = all.find((ch) => ch.c.trim() && !ch.math) ?? all[0]!;
+  const size = rows[0]!.size;
+  p.inlines = [{ type: "math", nodes: [{ k: "eqArr", rows: nodes }], display: true, size, color: lead.color, box: inkBox(all) }];
+  p.align = "center";
+  p.line = { rule: "auto", value: 1 };
+  const top = Math.min(...rows.map((l) => l.bbox[1]), ...all.map((ch) => (ch.math ? ch.y0 : ch.oy - 0.75 * ch.size)));
+  const bottom = Math.max(...rows.map((l) => l.bbox[3]), ...all.map((ch) => (ch.math ? ch.y1 : ch.oy + 0.25 * ch.size)));
+  p.spaceBefore = Math.max(0, Math.round((top - cursor) * 20) / 20);
+  const numbered = parts.some((r) => r.number);
+  // Centre on the equation itself when it isn't centred in the column.
+  const mid = (c.x0 + c.x1) / 2;
+  const shift = (Math.min(...all.map((ch) => ch.x0)) + Math.max(...all.map((ch) => ch.x1))) / 2 - mid;
+  if (!numbered && !lone && Math.abs(shift) > 6) {
+    if (shift > 0) p.indentLeft = 2 * shift;
+    else p.indentRight = -2 * shift;
+  }
+  ctx.meta.set(p, { size, bold: false, chars: all.length, lines: rows.length, list: null, firstLine: rows[0]!, lastLine: rows[rows.length - 1]! });
+  const built: BuiltParagraph = { paragraph: p, top: cursor + p.spaceBefore, bottom: cursor + p.spaceBefore + (bottom - top), pdfTop: top };
+  if (numbered) {
+    const numberColumn: MathNode = {
+      k: "eqArr",
+      rows: parts.map((r, i) => {
+        const text = r.number ? r.number.map((ch) => ch.c).join("").trim() : "";
+        return [[{ k: "phant", e: nodes[i]!.flat() }, ...(text ? [{ k: "r" as const, text, sty: "p" as const, scr: null, nor: false }] : [])]];
+      }),
+    };
+    built.equationNumber = [{ type: "math", nodes: [numberColumn], display: true, jc: "right", size, color: (parts.find((r) => r.number)?.number![0] ?? lead).color }];
+  } else if (lone) {
+    const t = trimmed(lone);
+    built.equationNumber = charsToInlines(t, { ...ctx.run, baseline: lone.baseline, justified: false });
+  }
   return built;
 }

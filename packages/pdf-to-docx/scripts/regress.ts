@@ -9,8 +9,19 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import * as mupdf from "mupdf";
 import { exportPdf, type ExportFormat } from "../src/index.ts";
+
+// mupdf frees what an export leaves behind through finalizers, but the collector doesn't count its
+// heap, so a run of many large files fills it before they run. Collect and yield after each file.
+setFlagsFromString("--expose-gc");
+const gc = runInNewContext("gc") as () => void;
+const settle = async () => {
+  gc();
+  await new Promise((r) => setTimeout(r, 50));
+};
 
 interface Result {
   pages: number;
@@ -49,6 +60,7 @@ async function run(outDir: string | undefined, files: string[]) {
       const p = join(dir, `${name}.${r.extension}`);
       writeFileSync(p, r.data);
       outputs.push(p);
+      await settle();
     }
     const office = process.env.RENDERER === "office" && (format === "docx" || format === "pptx");
     const profile = "file:///" + resolve(outDir, `lo-profile-${format}`).split("\\").join("/");
@@ -69,6 +81,9 @@ async function run(outDir: string | undefined, files: string[]) {
       const orig = mupdf.Document.openDocument(readFileSync(f), "application/pdf");
       const conv = existsSync(rendered) ? mupdf.Document.openDocument(readFileSync(rendered), "application/pdf") : null;
       const r = score(orig, conv);
+      // mupdf's heap isn't collected: free what was opened, or a long run runs out of memory.
+      orig.destroy();
+      conv?.destroy();
       (results[name] ??= {})[format] = r;
       console.log(`${format} ${name}: ${r.pages} -> ${r.rendered ?? "none"} pages, ${pct(r)}`);
     }
@@ -77,7 +92,11 @@ async function run(outDir: string | undefined, files: string[]) {
 }
 
 function pageLines(doc: mupdf.Document, i: number): string[] {
-  const t = JSON.parse(doc.loadPage(i).toStructuredText().asJSON()) as { blocks: { lines?: { text: string }[] }[] };
+  const page = doc.loadPage(i);
+  const stext = page.toStructuredText();
+  const t = JSON.parse(stext.asJSON()) as { blocks: { lines?: { text: string }[] }[] };
+  stext.destroy();
+  page.destroy();
   const out: string[] = [];
   for (const b of t.blocks) {
     for (const l of b.lines ?? []) {

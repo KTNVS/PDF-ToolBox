@@ -30,7 +30,58 @@ interface Item {
   /** Lines this item's characters came from. */
   lines: Set<Line>;
   consumed: boolean;
+  /** A tall delimiter stacked from pieces: the delimiter it is. */
+  delim?: string;
 }
+
+const OPENERS = "([{⟨⌊⌈";
+const CLOSERS = ")]}⟩⌋⌉";
+
+/**
+ * Tall delimiters TeX stacks from extension-font pieces: top, extension, middle and bottom pieces,
+ * and the delimiter they make. A bracket with only its top or only its bottom is a ceiling or a
+ * floor; a bar is extension pieces alone.
+ */
+const PIECE_SETS: { top: string; ext: string; mid: string; bottom: string; d: string; onlyTop?: string; onlyBottom?: string }[] = [
+  { top: "⎛", ext: "⎜", mid: "", bottom: "⎝", d: "(" },
+  { top: "⎞", ext: "⎟", mid: "", bottom: "⎠", d: ")" },
+  { top: "⎡", ext: "⎢", mid: "", bottom: "⎣", d: "[", onlyTop: "⌈", onlyBottom: "⌊" },
+  { top: "⎤", ext: "⎥", mid: "", bottom: "⎦", d: "]", onlyTop: "⌉", onlyBottom: "⌋" },
+  { top: "⎧", ext: "⎪", mid: "⎨", bottom: "⎩", d: "{" },
+  { top: "⎫", ext: "⎪", mid: "⎬", bottom: "⎭", d: "}" },
+  { top: "", ext: "|", mid: "", bottom: "", d: "|" },
+  { top: "", ext: "‖", mid: "", bottom: "", d: "‖" },
+];
+const inSet = (s: (typeof PIECE_SETS)[number], c: string) => c !== "" && (c === s.top || c === s.ext || c === s.mid || c === s.bottom);
+/** Height of a piece in ems (CMEX): ends of parentheses and brackets and middles of braces 1.76, ends of braces 0.9, extensions 0.6 (braces' 0.3). */
+const pieceHeight = (c: string) => ("⎛⎝⎞⎠⎡⎣⎤⎦⎨⎬".includes(c) ? 1.76 : "⎧⎩⎫⎭".includes(c) ? 0.9 : c === "⎪" ? 0.3 : 0.6);
+
+/** A single big delimiter glyph of the extension font (\big, \left up to 3 em). */
+const isBigDelim = (c: StyledChar) => c.font.tex === "ex" && (OPENERS.includes(c.c) || CLOSERS.includes(c.c));
+/** CMEX's single delimiter glyphs come in heights of 1.2, 1.8, 2.4 and 3 em, each wider than the last. */
+const BIG_HEIGHTS = [1.2, 1.8, 2.4, 3.0];
+const BIG_WIDTHS: Record<string, number[]> = {
+  "(": [0.458, 0.597, 0.736, 0.792],
+  "[": [0.417, 0.472, 0.528, 0.583],
+  "⌊": [0.472, 0.528, 0.583, 0.639],
+  "{": [0.583, 0.667, 0.75, 0.806],
+  "⟨": [0.472, 0.611, 0.75, 0.806],
+};
+const PAIR_OF: Record<string, string> = { ")": "(", "]": "[", "⌋": "⌊", "⌈": "⌊", "⌉": "⌊", "}": "{", "⟩": "⟨" };
+/** A big delimiter glyph's height in ems, told by its width. */
+function bigHeight(c: StyledChar): number {
+  const widths = BIG_WIDTHS[c.c] ?? BIG_WIDTHS[PAIR_OF[c.c] ?? ""];
+  if (!widths) return 1.2;
+  const w = (c.x1 - c.x0) / c.size;
+  let best = 0;
+  widths.forEach((x, k) => {
+    if (Math.abs(x - w) < Math.abs(widths[best]! - w)) best = k;
+  });
+  return BIG_HEIGHTS[best]!;
+}
+
+/** Nodes of big delimiters: they pair up around what they enclose (stretchy delimiters). */
+const bigDelims = new WeakSet<MathNode>();
 
 const NARY = "∑∏∐⋃⋂⨄⋀⋁⨁⨂⨀∫∬∭∮⨆⨅";
 const INTEGRALS = "∫∬∭∮";
@@ -127,6 +178,7 @@ function exclusiveRows(
   to: number,
   nearestFirst: "up" | "down",
   taken: (c: StyledChar, row: Item[]) => boolean = () => false,
+  owned: (row: Item[]) => boolean = () => false,
 ): Item[] {
   const inRange = items.filter((i) => !i.consumed && cx(i) >= x0 - 0.6 && cx(i) <= x1 + 0.6 && i.baseline > Math.min(from, to) && i.baseline < Math.max(from, to));
   if (inRange.length === 0) return [];
@@ -146,6 +198,12 @@ function exclusiveRows(
     const top = Math.min(...row.map((i) => i.top));
     const bottom = Math.max(...row.map((i) => i.bottom));
     if (reach !== null && (nearestFirst === "up" ? bottom < reach - 0.3 * s : top > reach + 0.3 * s)) break;
+    // A row larger than those taken is their base only if it overlaps them (x over x²); one that
+    // merely comes close is the next line (a matrix row under a fraction in small type).
+    if (reach !== null && s > 1.15 * Math.max(...out.map((i) => i.size)) && (nearestFirst === "up" ? bottom <= reach : top >= reach)) break;
+    // A further row that sits on (or hangs under) another bar is that bar's (fractions in the rows
+    // of a matrix).
+    if (reach !== null && owned(row)) break;
     // Any other ink on this baseline next to the bar means the row is running text, not ours
     // (a big operator's origin isn't a baseline: it hangs from it; ink already in a structure, or
     // that belongs to one, such as a neighbouring fraction, is maths).
@@ -164,6 +222,156 @@ function exclusiveRows(
     if (i.consumed || !i.char || !Number.isNaN(i.baseline) || cx(i) < x0 - 0.6 || cx(i) > x1 + 0.6 || !side(i)) continue;
     if (out.some((r) => r.baseline > i.char!.oy - 0.2 * i.size && r.baseline < i.char!.oy + 1.25 * i.size)) out.push(i);
   }
+  return out;
+}
+
+/**
+ * Stacks of delimiter pieces, one above the next in a column, as single tall delimiters (their
+ * pieces' boxes are only as tall as the font's ascent: the heights come from the pieces).
+ */
+function assembleDelimiters(items: Item[]): Item[] {
+  const pieces = items
+    .filter((i) => !i.consumed && i.char && i.char.font.tex === "ex" && PIECE_SETS.some((s) => inSet(s, i.char!.c)))
+    .sort((a, b) => a.char!.oy - b.char!.oy);
+  const used = new Set<Item>();
+  const out: Item[] = [];
+  for (const first of pieces) {
+    if (used.has(first)) continue;
+    const stack = [first];
+    let sets = PIECE_SETS.filter((s) => inSet(s, first.char!.c));
+    for (;;) {
+      const last = stack[stack.length - 1]!;
+      if (sets.some((s) => last.char!.c === s.bottom)) break;
+      const end = last.char!.oy + pieceHeight(last.char!.c) * last.size;
+      const next = pieces.find(
+        (q) => !used.has(q) && !stack.includes(q) && Math.abs(q.x0 - first.x0) < 0.5 && Math.abs(q.size - first.size) < 0.3 &&
+          q.char!.oy > last.char!.oy + 0.1 * first.size && q.char!.oy < end + 0.3 * first.size && sets.some((s) => inSet(s, q.char!.c)),
+      );
+      if (!next) break;
+      sets = sets.filter((s) => inSet(s, next.char!.c));
+      stack.push(next);
+    }
+    const chars = stack.map((i) => i.char!.c);
+    const s = sets[0];
+    if (!s || chars.length < 2) continue;
+    const hasTop = chars[0] === s.top;
+    const hasBottom = chars[chars.length - 1] === s.bottom;
+    const d = !s.top ? s.d : hasTop && hasBottom ? s.d : hasTop ? s.onlyTop : hasBottom ? s.onlyBottom : undefined;
+    if (!d) continue;
+    for (const i of stack) used.add(i);
+    // A piece drawn twice in one place belongs to the stack too.
+    const twins = pieces.filter((q) => !used.has(q) && stack.some((p) => p.char!.c === q.char!.c && Math.abs(p.x0 - q.x0) < 0.3 && Math.abs(p.char!.oy - q.char!.oy) < 0.1));
+    for (const q of twins) used.add(q);
+    const last = stack[stack.length - 1]!;
+    const node: MathNode = { k: "r", text: d, sty: null, scr: null, nor: false };
+    bigDelims.add(node);
+    const comp = composite(node, [...stack, ...twins], NaN, first.size);
+    comp.top = first.char!.oy - 0.05 * first.size;
+    comp.bottom = last.char!.oy + pieceHeight(last.char!.c) * last.size;
+    comp.delim = d;
+    out.push(comp);
+  }
+  return out;
+}
+
+/** A big delimiter's top and bottom. */
+function delimExtent(d: Item): [number, number] {
+  if (d.delim || !d.char) return [d.top, d.bottom];
+  return [d.char.oy - 0.05 * d.size, d.char.oy + bigHeight(d.char) * d.size];
+}
+
+const delimChar = (d: Item) => d.delim ?? d.char!.c;
+
+/**
+ * Big delimiters paired as TeX pairs them: openers from the right take the nearest closer of their
+ * height after them, bars pair from the left. Inner pairs come first.
+ */
+function pairDelimiterItems(delims: Item[]): [Item, Item][] {
+  const sameSize = (a: Item, b: Item) => {
+    const [at, ab] = delimExtent(a);
+    const [bt, bb] = delimExtent(b);
+    const s = Math.max(a.size, b.size);
+    return Math.abs(at - bt) < 0.3 * s && Math.abs(ab - bb) < 0.3 * s;
+  };
+  const pairs: [Item, Item][] = [];
+  const paired = new Set<Item>();
+  for (const o of delims.filter((d) => OPENERS.includes(delimChar(d))).sort((a, b) => b.x0 - a.x0)) {
+    const c = delims.filter((d) => !paired.has(d) && CLOSERS.includes(delimChar(d)) && d.x0 > o.x1 - 0.5 && sameSize(o, d)).sort((a, b) => a.x0 - b.x0)[0];
+    if (!c) continue;
+    pairs.push([o, c]);
+    paired.add(o).add(c);
+  }
+  const bars = delims.filter((d) => "|‖".includes(delimChar(d))).sort((a, b) => a.x0 - b.x0);
+  for (const b of bars) {
+    if (paired.has(b)) continue;
+    const c = bars.find((d) => !paired.has(d) && d !== b && delimChar(d) === delimChar(b) && d.x0 > b.x1 - 0.5 && sameSize(b, d));
+    if (!c) continue;
+    pairs.push([b, c]);
+    paired.add(b).add(c);
+  }
+  return pairs.sort((p, q) => p[1].x1 - p[0].x0 - (q[1].x1 - q[0].x0));
+}
+
+/**
+ * A grid (matrix, cases) from what lies between its delimiters: rows on baselines of full-size type
+ * set a line or more apart, which scripts and hanging glyphs join; columns where every row leaves
+ * a gap as wide as TeX's between columns. Null for a single row.
+ */
+function gridNode(content: Item[], jc: "left" | "center"): MathNode | null {
+  const known = content.filter((i) => !Number.isNaN(i.baseline));
+  if (known.length === 0) return null;
+  const big = Math.max(...known.map((i) => i.size));
+  const rows: { baseline: number; items: Item[] }[] = [];
+  for (const a of known.filter((i) => i.size >= 0.85 * big).sort((p, q) => p.baseline - q.baseline)) {
+    const last = rows[rows.length - 1];
+    if (last && a.baseline - last.baseline < 0.5 * big) last.items.push(a);
+    else rows.push({ baseline: a.baseline, items: [a] });
+  }
+  if (rows.length < 2) return null;
+  for (const i of content) {
+    if (rows.some((r) => r.items.includes(i))) continue;
+    const y = Number.isNaN(i.baseline) ? (i.top + i.bottom) / 2 + 0.25 * i.size : i.baseline;
+    rows.reduce((p, q) => (Math.abs(q.baseline - y) < Math.abs(p.baseline - y) ? q : p)).items.push(i);
+  }
+  const cols: [number, number][] = [];
+  for (const [a, b] of content.map((i) => [i.x0, i.x1] as const).sort((p, q) => p[0] - q[0])) {
+    const last = cols[cols.length - 1];
+    if (last && a - last[1] < 0.6 * big) last[1] = Math.max(last[1], b);
+    else cols.push([a, b]);
+  }
+  const colOf = (i: Item) => {
+    const x = cx(i);
+    let best = 0;
+    cols.forEach(([a, b], k) => {
+      const d = x < a ? a - x : x > b ? x - b : 0;
+      const [ba, bb] = cols[best]!;
+      if (d < (x < ba ? ba - x : x > bb ? x - bb : 0)) best = k;
+    });
+    return best;
+  };
+  const cells = rows.map((r) => cols.map((_, k) => cellNodes(r.items.filter((i) => colOf(i) === k), big)));
+  return { k: "m", rows: cells, jc };
+}
+
+/** A grid cell; items the author spaced well apart by hand keep a space between them. */
+function cellNodes(items: Item[], size: number): MathNode[] {
+  const sorted = [...items].sort((a, b) => a.x0 - b.x0);
+  const groups: Item[][] = [];
+  const gaps: number[] = [];
+  let reach = -Infinity;
+  for (const i of sorted) {
+    if (groups.length && i.x0 - reach < 0.4 * size) groups[groups.length - 1]!.push(i);
+    else {
+      if (groups.length) gaps.push(i.x0 - reach);
+      groups.push([i]);
+    }
+    reach = Math.max(reach, i.x1);
+  }
+  const out: MathNode[] = [];
+  groups.forEach((g, k) => {
+    if (k > 0) out.push({ k: "r", text: gaps[k - 1]! >= 0.75 * size ? " " : " ", sty: null, scr: null, nor: false });
+    out.push(...parseRow(g));
+  });
   return out;
 }
 
@@ -186,6 +394,36 @@ export function buildMath(lines: Line[], rules: MathRule[]): MathPass {
   for (const l of lines) for (const c of l.chars) if (c.c.trim() || isRadical(c)) items.push(itemOf(c, l));
   const composites: Item[] = [];
   const live = () => [...items.filter((i) => !i.consumed), ...composites.filter((i) => !i.consumed)];
+
+  // 0. Delimiters stacked from pieces become single tall delimiters, and three periods stacked
+  // straight or diagonally down (\vdots, \ddots) one symbol.
+  composites.push(...assembleDelimiters(items));
+  const periods = items.filter((i) => i.char?.c === ".").sort((a, b) => a.x0 - b.x0 || a.char!.oy - b.char!.oy);
+  const below = (p: Item) =>
+    periods.find(
+      (q) => q !== p && !q.consumed && Math.abs(q.size - p.size) < 0.3 && q.char!.oy - p.char!.oy > 0.2 * p.size && q.char!.oy - p.char!.oy < 0.6 * p.size &&
+        q.x0 - p.x0 > -0.5 && q.x0 - p.x0 < 0.8 * p.size,
+    );
+  for (const a of periods) {
+    if (a.consumed) continue;
+    const b = below(a);
+    const c = b && below(b);
+    if (!b || !c) continue;
+    const [dx1, dx2] = [b.x0 - a.x0, c.x0 - b.x0];
+    const straight = Math.abs(dx1) < 0.5 && Math.abs(dx2) < 0.5;
+    const diagonal = dx1 > 0.15 * a.size && dx2 > 0.15 * a.size && Math.abs(dx1 - dx2) < 0.1 * a.size;
+    if (!straight && !diagonal) continue;
+    // The lowest dot, on the baseline, becomes the symbol; the others go.
+    const ch = c.char!;
+    ch.c = straight ? "⋮" : "⋱";
+    ch.x0 = c.x0 = Math.min(a.x0, c.x0);
+    // A period is ink on its baseline only.
+    ch.y0 = c.top = a.char!.oy - 0.15 * a.size;
+    for (const p of [a, b]) {
+      p.consumed = true;
+      p.char!.c = " ";
+    }
+  }
 
   // 1. Accents over a base: text accents merge into the letter, maths accents become structures.
   for (const a of items) {
@@ -280,6 +518,15 @@ export function buildMath(lines: Line[], rules: MathRule[]): MathPass {
         c.size < op.size && apart(op, rule) && rule.y > op.char!.oy && rule.y < op.char!.oy + 1.5 * op.size &&
         cx(c) >= op.x0 - 0.3 * op.size && cx(c) <= op.x1 + 0.3 * op.size && c.oy > op.char!.oy - 1.6 * op.size && c.oy < op.char!.oy + 3 * op.size,
     );
+  // Ink between big delimiters (a matrix beside a fraction) is maths too, for a bar outside them.
+  const grids = pairDelimiterItems(live().filter((i) => i.delim || (i.char && isBigDelim(i.char)))).map(([l, r]) => ({
+    x0: l.x1,
+    x1: r.x0,
+    top: Math.min(delimExtent(l)[0], delimExtent(r)[0]),
+    bottom: Math.max(delimExtent(l)[1], delimExtent(r)[1]),
+  }));
+  const inGrid = (c: StyledChar, rule: MathRule) =>
+    grids.some((g) => cx(c) > g.x0 && cx(c) < g.x1 && c.oy > g.top && c.oy < g.bottom && !(rule.x0 > g.x0 - 0.5 && rule.x1 < g.x1 + 0.5 && rule.y > g.top && rule.y < g.bottom));
   const retry: MathRule[] = [];
   const bars = [...rules].sort((a, b) => a.x1 - a.x0 - (b.x1 - b.x0));
   for (let pass = 0; pass < 2; pass++) {
@@ -315,9 +562,27 @@ export function buildMath(lines: Line[], rules: MathRule[]): MathPass {
       }
       // A fraction bar has its numerator just above and denominator just below, both within its width.
       const s = Math.max(5, ...pool.filter((i) => cx(i) >= rule.x0 && cx(i) <= rule.x1 && Math.abs(i.baseline - rule.y) < 30).map((i) => i.size));
-      const inStructure = (c: StyledChar, row: Item[]) => taken(c) || elsewhere(c, rule, s) || script(c, row, rule);
-      const num = exclusiveRows(pool, allChars, rule.x0, rule.x1, rule.y - 2.6 * s, rule.y - 0.06 * s, "up", inStructure);
-      const den = exclusiveRows(pool, allChars, rule.x0, rule.x1, rule.y + 0.3 * s, rule.y + 2.6 * s, "down", inStructure);
+      const inStructure = (c: StyledChar, row: Item[]) => taken(c) || elsewhere(c, rule, s) || inGrid(c, rule) || script(c, row, rule);
+      // Rows of a matrix lie close: a row just above another fraction bar (no longer than this one,
+      // with ink under it too) is that bar's numerator, one just under it with ink above, its
+      // denominator.
+      const inkBy = (r: MathRule, below: boolean, row: Item[]) =>
+        allChars.some(
+          (c) => c.c.trim() && !row.some((i) => i.char === c) && cx(c) > r.x0 - 0.5 && cx(c) < r.x1 + 0.5 &&
+            (below ? c.oy > r.y && c.oy < r.y + 1.3 * c.size : c.oy < r.y && c.oy > r.y - 1.0 * c.size),
+        );
+      const owned = (down: boolean) => (row: Item[]) => {
+        const b = row[0]!.baseline;
+        const rs = Math.max(...row.map((i) => i.size));
+        const x0 = Math.min(...row.map((i) => i.x0));
+        const x1 = Math.max(...row.map((i) => i.x1));
+        return rules.some(
+          (r) => r !== rule && !r.sources.some((src) => usedRules.has(src)) && r.x1 - r.x0 <= len + 1 && Math.min(r.x1, x1) - Math.max(r.x0, x0) > 0.5 * (x1 - x0) &&
+            (down ? r.y > b && r.y - b < 0.8 * rs && inkBy(r, true, row) : r.y < b && b - r.y < 1.0 * rs && inkBy(r, false, row)),
+        );
+      };
+      const num = exclusiveRows(pool, allChars, rule.x0, rule.x1, rule.y - 2.6 * s, rule.y - 0.06 * s, "up", inStructure, owned(false));
+      const den = exclusiveRows(pool, allChars, rule.x0, rule.x1, rule.y + 0.3 * s, rule.y + 2.6 * s, "down", inStructure, owned(true));
       if (num.length === 0 || den.length === 0) {
         if (pass === 0) retry.push(rule);
         continue;
@@ -398,6 +663,77 @@ export function buildMath(lines: Line[], rules: MathRule[]): MathPass {
     composites.push(composite(node, [op, ...above, ...below], NaN, op.size));
   }
 
+  // 3b. Rows between big delimiters of one height (matrices, vectors), inner pairs first, and rows
+  // after a left brace alone (cases). A single row is left to the row it sits in.
+  const delims = live().filter((i) => i.delim || (i.char && isBigDelim(i.char)));
+  if (delims.length > 0) {
+    const pairs = pairDelimiterItems(delims);
+    const paired = new Set(pairs.flat());
+    const mid = (i: Item) => (i.top + i.bottom) / 2;
+    for (const [l, r] of pairs) {
+      const top = Math.min(delimExtent(l)[0], delimExtent(r)[0]);
+      const bottom = Math.max(delimExtent(l)[1], delimExtent(r)[1]);
+      const content = live().filter((i) => i !== l && i !== r && cx(i) > l.x1 - 0.5 && cx(i) < r.x0 + 0.5 && mid(i) > top && mid(i) < bottom);
+      const grid = gridNode(content, "center");
+      if (!grid) continue;
+      const node: MathNode = { k: "d", beg: delimChar(l), end: delimChar(r), e: [grid] };
+      composites.push(composite(node, [l, ...content, r], NaN, Math.max(l.size, r.size), [{ x0: l.x0, x1: r.x1, top, bottom }]));
+    }
+    // Cases: rows to the right of a brace, up to a wide gap (the equation number), or up to the
+    // gap before another column of text (lines starting there just above or below the brace).
+    for (const o of delims.filter((d) => !paired.has(d) && !d.consumed && delimChar(d) === "{")) {
+      const [top, bottom] = delimExtent(o);
+      const s = o.size;
+      const right = live()
+        .filter((i) => i !== o && i.x0 > o.x1 - 0.5 && mid(i) > top && mid(i) < bottom)
+        .sort((a, b) => a.x0 - b.x0);
+      const kept: Item[] = [];
+      let reach = o.x1;
+      for (const i of right) {
+        const gap = i.x0 - reach;
+        const column =
+          gap > 1.2 * s &&
+          lines.some((l) => l.bbox[0] > reach && l.bbox[0] < i.x0 + 0.5 * s && ((l.bbox[3] < top && l.bbox[3] > top - 1.5 * s) || (l.bbox[1] > bottom && l.bbox[1] < bottom + 1.5 * s)));
+        if (gap > 2.5 * s || column) break;
+        kept.push(i);
+        reach = Math.max(reach, i.x1);
+      }
+      const grid = gridNode(kept, "left");
+      if (!grid) continue;
+      composites.push(composite({ k: "d", beg: "{", end: "", e: [grid] }, [o, ...kept], NaN, s, [{ x0: o.x0, x1: reach, top, bottom }]));
+    }
+  }
+
+  // A tall delimiter left alone takes the scripts beside its top and foot (an evaluation bar
+  // |^b_a): they were set on the lines of its pieces.
+  for (const d of composites.filter((c) => c.delim && !c.consumed)) {
+    const s = d.size;
+    const mid = (d.top + d.bottom) / 2;
+    const small = live().filter((i) => i !== d && !Number.isNaN(i.baseline) && i.size < 0.85 * s);
+    const runFrom = (first: Item) => {
+      const run = [first];
+      let reach = first.x1;
+      for (const i of small.filter((q) => q !== first && q.x0 >= first.x0 && Math.abs(q.baseline - first.baseline) < 0.5 * first.size).sort((p, q) => p.x0 - q.x0)) {
+        if (i.x0 - reach > 0.3 * s) break;
+        run.push(i);
+        reach = Math.max(reach, i.x1);
+      }
+      return run;
+    };
+    const near = small.filter((i) => i.x0 >= d.x1 - 0.5 && i.x0 < d.x1 + 0.6 * s && i.baseline > d.top - 0.3 * s && i.baseline < d.bottom + 0.6 * s);
+    // Each script starts at its first glyph (τ of τ₁, not the 1 hanging lower).
+    const upper = near.filter((i) => i.baseline < mid).sort((p, q) => p.x0 - q.x0 || q.size - p.size)[0];
+    const lower = near.filter((i) => i.baseline > mid).sort((p, q) => p.x0 - q.x0 || q.size - p.size)[0];
+    const sup = upper ? runFrom(upper) : [];
+    const sub = lower ? runFrom(lower).filter((i) => !sup.includes(i)) : [];
+    if (!sup.length && !sub.length) continue;
+    const e = [d.node!];
+    const node: MathNode = sup.length && sub.length ? { k: "subsup", e, sub: parseRow(sub), sup: parseRow(sup) } : sup.length ? { k: "sup", e, sup: parseRow(sup) } : { k: "sub", e, sub: parseRow(sub) };
+    const comp = composite(node, [d, ...sup, ...sub], NaN, s);
+    comp.top = Math.min(comp.top, d.top);
+    composites.push(comp);
+  }
+
   // 4. Fold structures into the lines they sit on.
   const top = composites.filter((c) => !c.consumed);
   if (top.length === 0) return { lines: joinMathLines(lines.map((l) => ({ ...l, chars: [...l.chars] }))), usedRules };
@@ -436,10 +772,12 @@ export function buildMath(lines: Line[], rules: MathRule[]): MathPass {
     if (host) pseudo.oy = host.baseline;
     else if (Number.isNaN(hostBaseline)) pseudo.oy = axis;
     if (host) {
-      host.chars = mergeChars(host.chars, [pseudo]);
+      host.chars = gridSpaces(mergeChars(host.chars, [pseudo], gridBesideProse));
       host.bbox = [Math.min(host.bbox[0], comp.x0), Math.min(host.bbox[1], comp.top), Math.max(host.bbox[2], comp.x1), Math.max(host.bbox[3], comp.bottom)];
     } else {
-      out.push({ id: -1, bbox: [comp.x0, comp.top, comp.x1, comp.bottom], baseline: hostBaseline, size: comp.size, chars: [pseudo], dir: [1, 0] });
+      // A grid alone in its display sits on the axis too.
+      const baseline = Number.isNaN(hostBaseline) && comp.node?.k === "d" ? pseudo.oy : hostBaseline;
+      out.push({ id: -1, bbox: [comp.x0, comp.top, comp.x1, comp.bottom], baseline, size: comp.size, chars: [pseudo], dir: [1, 0] });
     }
   }
   // Lines that lost characters get their baseline back from what remains.
@@ -466,14 +804,35 @@ export function buildMath(lines: Line[], rules: MathRule[]): MathPass {
 }
 
 /**
+ * A grid (matrix) next to a word of running text: they keep a word space between them, which
+ * mupdf doesn't infer after an extension-font bracket.
+ */
+function gridBesideProse(p: StyledChar, n: StyledChar): boolean {
+  const grid = (c: StyledChar) => c.math?.k === "d" && c.math.e[0]?.k === "m";
+  const word = (c: StyledChar) => !isMathChar(c) && /\p{L}/u.test(c.c);
+  return (grid(p) && word(n)) || (word(p) && grid(n));
+}
+
+/** The space between a grid and a word takes the word's style: it is the text's, not the equation's. */
+function gridSpaces(chars: StyledChar[]): StyledChar[] {
+  return chars.map((c, k) => {
+    const p = chars[k - 1];
+    const n = chars[k + 1];
+    if (c.c !== " " || !p || !n || !gridBesideProse(p, n)) return c;
+    const { math: _m, footnote: _f, footnoteRest: _r, ...word } = p.math ? n : p;
+    return { ...word, c: " ", x0: c.x0, x1: c.x1, ox: c.ox };
+  });
+}
+
+/**
  * Puts an equation's pieces back on one line: fragments holding only scripts join the line they
  * overlap, and maths pieces on the same baseline with small gaps join each other.
  */
 function joinMathLines(lines: Line[]): Line[] {
   const merge = (host: Line, l: Line) => {
     // Prose on either side of a join is separated by a word space (stretched in justified text, up
-    // to the largest gap joined here); maths is not.
-    host.chars = mergeChars(host.chars, l.chars, (p, n) => !isMathChar(p) && !isMathChar(n), 0.9);
+    // to the largest gap joined here); maths is not, except a matrix in running text.
+    host.chars = gridSpaces(mergeChars(host.chars, l.chars, (p, n) => (!isMathChar(p) && !isMathChar(n)) || gridBesideProse(p, n), 0.9));
     host.bbox = [Math.min(host.bbox[0], l.bbox[0]), Math.min(host.bbox[1], l.bbox[1]), Math.max(host.bbox[2], l.bbox[2]), Math.max(host.bbox[3], l.bbox[3])];
   };
   // Maths, or bare TeX symbols (a bracket left behind when its neighbours moved into a fraction).
@@ -553,7 +912,10 @@ function charNode(c: StyledChar): MathNode {
 function itemNodes(i: Item): MathNode[] {
   if (i.node) return [i.node];
   if (i.char?.math) return [i.char.math];
-  return i.char ? [charNode(i.char)] : [];
+  if (!i.char) return [];
+  const n = charNode(i.char);
+  if (isBigDelim(i.char)) bigDelims.add(n);
+  return [n];
 }
 
 /** Parses one horizontal expression: atoms on a main baseline with scripts attached. */
@@ -601,8 +963,38 @@ function parseRow(items: Item[]): MathNode[] {
   return finish(atoms);
 }
 
+/**
+ * Big delimiters around what they enclose become stretchy delimiters (Word sizes them to their
+ * content): openers pair with the next closer, bars with the next bar. A closer may carry scripts
+ * ((…)²); a delimiter left without its partner stays a character.
+ */
+function pairDelimiters(atoms: MathNode[]): MathNode[] {
+  const out: MathNode[] = [];
+  const open: number[] = [];
+  const textOf = (n: MathNode | undefined) => (n?.k === "r" ? n.text : "");
+  for (const a of atoms) {
+    const scripted = (a.k === "sup" || a.k === "sub" || a.k === "subsup") && a.e.length === 1 && bigDelims.has(a.e[0]!);
+    const d = bigDelims.has(a) ? a : scripted ? (a as { e: MathNode[] }).e[0]! : null;
+    const ch = textOf(d ?? undefined);
+    const bar = ch === "|" || ch === "‖";
+    const closes = !!d && open.length > 0 && (CLOSERS.includes(ch) || (bar && textOf(out[open[open.length - 1]!]) === ch));
+    if (closes) {
+      const k = open.pop()!;
+      const beg = textOf(out[k]);
+      const inner = out.splice(k).slice(1);
+      const node: MathNode = { k: "d", beg, end: ch, e: finish(inner) };
+      out.push(d === a ? node : { ...(a as Extract<MathNode, { k: "sup" | "sub" | "subsup" }>), e: [node] });
+      continue;
+    }
+    if (d === a && (OPENERS.includes(ch) || bar)) open.push(out.length);
+    out.push(a);
+  }
+  return out;
+}
+
 /** Groups operator operands, pairs stretchy delimiters and merges adjacent runs. */
 function finish(atoms: MathNode[]): MathNode[] {
+  atoms = pairDelimiters(atoms);
   // n-ary operators take what follows them, up to a relation; an operator in there takes the rest
   // of that in turn (∑ᵢ ∑ₜ x).
   const out: MathNode[] = [];

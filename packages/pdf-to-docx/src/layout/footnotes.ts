@@ -78,9 +78,15 @@ export function detectFootnotes(lines: Line[], graphics: GraphicItem[], pageHeig
   const notes: FoundNote[] = [];
   for (const l of area) {
     const mark = leadingMark(l);
-    if (mark) notes.push({ mark: mark.map((c) => c.c).join(""), lines: [l], markChars: mark, refChars: [] });
-    else if (notes.length) notes[notes.length - 1]!.lines.push(l);
-    else return null;
+    if (mark) {
+      notes.push({ mark: mark.map((c) => c.c).join(""), lines: [l], markChars: mark, refChars: [] });
+      continue;
+    }
+    // A line continues the last note in its own column (notes in two columns share baselines).
+    const overlaps = (n: FoundNote) => Math.min(n.lines[0]!.bbox[2], l.bbox[2]) > Math.max(n.lines[0]!.bbox[0], l.bbox[0]);
+    const own = [...notes].reverse().find(overlaps) ?? notes[notes.length - 1];
+    if (!own) return null;
+    own.lines.push(l);
   }
   if (notes.length === 0) return null;
   // Each mark must appear raised in the body above, outside maths.

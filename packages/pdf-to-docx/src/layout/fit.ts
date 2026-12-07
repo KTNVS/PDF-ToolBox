@@ -30,6 +30,12 @@ export interface FitInput {
   /** Available text width per line, without adjustments. */
   firstWidth: number;
   restWidth: number;
+  /**
+   * Lines set beside a float, by line: a left float takes `shift` off the line's width (the
+   * paragraph's width still changes it); a right float caps the width at `cut` less than usual
+   * (the float's edge stays put however the paragraph is widened).
+   */
+  narrow?: ({ shift: number; cut: number } | null)[];
   metrics: Metrics;
   /** Whether the paragraph joined lines with a soft hyphen after line i. */
   softHyphenAfter: boolean[];
@@ -119,11 +125,11 @@ function tokens(input: FitInput): Token[] {
  * Greedy wrap; returns the token index each line starts at. `delta` is the extra letter spacing
  * of each original line; spaces may be squeezed to `shrink` times their width to fit a word.
  */
-function wrap(tokens: Token[], first: number, rest: number, delta: (line: number) => number, shrink: number): number[] {
+function wrap(tokens: Token[], width: (line: number) => number, delta: (line: number) => number, shrink: number): number[] {
   const starts = [0];
   let words = 0;
   let spaces = 0;
-  let avail = first;
+  let avail = width(0);
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i]!;
     const w = t.width + delta(t.line) * t.chars;
@@ -136,7 +142,7 @@ function wrap(tokens: Token[], first: number, rest: number, delta: (line: number
       starts.push(i);
       words = w;
       spaces = 0;
-      avail = rest;
+      avail = width(starts.length - 1);
       if (starts.length > tokens.length + 1) break;
     } else {
       words += w;
@@ -144,6 +150,13 @@ function wrap(tokens: Token[], first: number, rest: number, delta: (line: number
     }
   }
   return starts;
+}
+
+/** Room for Word's line `k` of the paragraph widened by `widen`. */
+function widthAt(input: FitInput, k: number, widen: number): number {
+  const base = k === 0 ? input.firstWidth : input.restWidth;
+  const n = input.narrow?.[k];
+  return n ? Math.min(base + widen - n.shift, base - n.cut) : base + widen;
 }
 
 const equal = (a: number[], b: number[]) => a.length === b.length && a.every((v, i) => v === b[i]);
@@ -172,17 +185,17 @@ export function fitLineBreaks(input: FitInput): FitResult | null {
 function fitWith(input: FitInput, toks: Token[], target: number[], shrinks: number[]): FitResult | null {
   const uniform = (d: number) => input.lines.map(() => d);
   const scales = input.slack ? [1 - input.slack, 1, 1 + input.slack] : [1];
-  const fits = (first: number, rest: number, delta: (line: number) => number) =>
-    shrinks.every((k) => scales.every((s) => equal(wrap(toks, first * s, rest * s, delta, k), target)));
-  const asIs = fits(input.firstWidth, input.restWidth, () => 0);
+  const fits = (widen: number, delta: (line: number) => number) =>
+    shrinks.every((k) => scales.every((s) => equal(wrap(toks, (line) => widthAt(input, line, widen) * s, delta, k), target)));
+  const asIs = fits(0, () => 0);
   // Already breaking as in the PDF: leave it, if ragged text has room to spare both ways (a
   // justified paragraph's width shows, so it stays).
-  if (asIs && (input.justified || [-EDGE, EDGE].every((w) => fits(input.firstWidth + w, input.restWidth + w, () => 0)))) return { widen: 0, spacing: uniform(0) };
+  if (asIs && (input.justified || [-EDGE, EDGE].every((w) => fits(w, () => 0)))) return { widen: 0, spacing: uniform(0) };
   // Width first (invisible for ragged text), then letter spacing in Word's 1/20 pt steps.
   for (const spacing of STEPS) {
     const valid: number[] = [];
     for (let widen = -2; widen <= 2.001; widen += 0.1) {
-      if (fits(input.firstWidth + widen, input.restWidth + widen, () => spacing)) valid.push(widen);
+      if (fits(widen, () => spacing)) valid.push(widen);
     }
     if (valid.length > 0) {
       // The middle of the widest valid range is the most robust against renderer rounding.
@@ -231,12 +244,12 @@ function fitPerLine(input: FitInput, toks: Token[], target: number[], shrinks: n
       const a = target[k]!;
       const b = target[k + 1];
       const line = toks[a]!.line;
-      const avail = (k === 0 ? input.firstWidth : input.restWidth) + widen;
+      const avail = widthAt(input, k, widen);
       const slice = toks.slice(a, b === undefined ? toks.length : b + 1);
       const want = b === undefined ? [0] : [0, b - a];
       const works = (d: number, m: number) => {
         s[line] = d;
-        const at = (w: number) => shrinks.every((sh) => equal(wrap(slice, w, w, (l) => s[l]!, sh), want));
+        const at = (w: number) => shrinks.every((sh) => equal(wrap(slice, () => w, (l) => s[l]!, sh), want));
         return at(avail * (1 - (input.slack ?? 0)) - m) && at(avail * (1 + (input.slack ?? 0)) + m);
       };
       const d = STEPS.find((x) => works(x, MARGIN)) ?? STEPS.find((x) => works(x, 0));

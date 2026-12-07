@@ -552,9 +552,12 @@ function anchorOf(placement: Placement, ctx: OdtContext): { attrs: string; props
   if (placement.kind === "inline") {
     return { attrs: ' text:anchor-type="as-char"', props: ' style:vertical-pos="bottom" style:vertical-rel="baseline"' };
   }
+  // Square wrapping: the side the text takes, and the frame's margins as its distance from the text.
+  const wd = placement.wrapDist;
+  const margins = wd ? ` fo:margin-top="${pt(wd.top)}" fo:margin-bottom="${pt(wd.bottom)}" fo:margin-left="${pt(wd.left)}" fo:margin-right="${pt(wd.right)}"` : "";
   const wrap =
     placement.wrap === "square"
-      ? ' style:wrap="parallel" style:number-wrapped-paragraphs="no-limit"'
+      ? ` style:wrap="${placement.wrapSide === "left" || placement.wrapSide === "right" ? placement.wrapSide : "parallel"}" style:number-wrapped-paragraphs="no-limit"${margins}`
       : placement.wrap === "topAndBottom"
         ? ' style:wrap="none"'
         : ` style:wrap="run-through" style:run-through="${placement.behindText ? "background" : "foreground"}"`;
@@ -725,6 +728,22 @@ export function drawingXml(d: Drawing, ctx: OdtContext): string {
     case "shape":
       return shapeXml(d, ctx, null, anchorOf(d.placement, ctx));
     case "textbox": {
+      // Writer draws a frame's border inside the frame; Word (like the PDF) centres it on the
+      // edge. The frame grows by half the border all round, and its text and wrap gaps move in
+      // by as much, so the box, its text and the text around it sit where Word has them.
+      const pl = d.placement;
+      const b = d.border && d.rotation % 360 === 0 && d.vertical === "horz" && pl.kind === "anchor" ? d.border.width / 2 : 0;
+      if (b > 0 && pl.kind === "anchor") {
+        const wd = pl.wrapDist;
+        const less = (v: number) => Math.max(0, v - b);
+        d = {
+          ...d,
+          width: d.width + 2 * b,
+          height: d.height + 2 * b,
+          placement: { ...pl, x: pl.x - b, y: pl.y - b, wrapDist: wd ? { top: less(wd.top), bottom: less(wd.bottom), left: less(wd.left), right: less(wd.right) } : wd },
+          blocks: d.blocks.map((p, i) => ({ ...p, indentLeft: less(p.indentLeft), indentRight: less(p.indentRight), spaceBefore: i === 0 ? less(p.spaceBefore) : p.spaceBefore })),
+        };
+      }
       const anchor = anchorOf(d.placement, ctx);
       const frame = d.placement.kind === "anchor" ? { x: d.placement.x, y: d.placement.y } : { x: 0, y: 0 };
       return textBoxXml(d, ctx, frame, anchor, false);

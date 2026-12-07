@@ -4,6 +4,7 @@ import type { Rect } from "../model.ts";
 import { median, unionAll } from "./geom.ts";
 import { dominantTag, type Line } from "./lines.ts";
 import { buildParagraph, groupParagraphs, mergeRows, type Container, type FlowContext } from "./paragraphs.ts";
+import { clearOfFloats, findFloat, type Float } from "./floats.ts";
 import { xGaps, yGaps, type CellRegion, type EdgeStyle, type TableRegion } from "./tables.ts";
 
 export type FlowItem =
@@ -122,7 +123,7 @@ function emptyRunStyle(font: string): RunStyle {
   };
 }
 
-function borderOf(e: EdgeStyle | null): Border | undefined {
+export function borderOf(e: EdgeStyle | null): Border | undefined {
   return e ? { style: e.dashed ? "dashed" : "single", width: e.width, color: e.color, space: 0 } : undefined;
 }
 
@@ -134,8 +135,26 @@ export function layoutFlow(items: FlowItem[], c: Container, cursor: number, ctx:
   let y = cursor;
   for (let ui = 0; ui < units.length; ui++) {
     const u = units[ui]!;
+    const ubox: Rect = u.kind === "lines" ? unionAll(u.lines.map((l) => l.bbox)) : u.kind === "table" ? u.table.bbox : u.bbox;
+    // Anything but lines of text beside a float found already: Word can't wrap it.
+    if (u.kind !== "lines" && ctx.floatsFound) for (const [cand, f] of ctx.floatsFound) if (besideOf(f, ubox)) ctx.floatClash?.add(cand);
+    if (u.kind !== "lines") ctx.flowBoxes?.push({ box: ubox, c });
     if (u.kind === "lines") {
-      const rows = mergeRows(u.lines);
+      let rows = mergeRows(u.lines);
+      if (ctx.floatsFound) {
+        for (const cand of ctx.floatCandidates ?? []) {
+          if (ctx.floatsFound.has(cand)) continue;
+          const f = findFloat(cand.frame, rows, c, cand.others);
+          if (!f) continue;
+          f.key = cand;
+          ctx.floatsFound.set(cand, f);
+          // Text laid out before it beside it wasn't set around it.
+          if (ctx.flowBoxes?.some((b) => besideOf(f, b.box))) ctx.floatClash?.add(cand);
+        }
+        // Lines beside a float are laid out as if it weren't there (Word wraps them around it).
+        rows = clearOfFloats(rows, [...ctx.floatsFound.values()], c);
+      }
+      ctx.flowBoxes?.push({ box: ubox, c });
       const built: Paragraph[] = [];
       const unitBlocks: Block[] = [];
       const paras = groupParagraphs(rows, c, ctx.lineRatio, ctx.rowBaselines);
@@ -147,6 +166,7 @@ export function layoutFlow(items: FlowItem[], c: Container, cursor: number, ctx:
           unitBlocks.push(b.paragraph);
         }
         ctx.tops?.set(b.paragraph, b.pdfTop);
+        ctx.paraColumn?.set(b.paragraph, c);
         y = b.bottom;
       }
       assignLists(built, ctx.meta, ctx.lists, ctx.run.fallbackFont);
@@ -218,6 +238,13 @@ export function layoutFlow(items: FlowItem[], c: Container, cursor: number, ctx:
     }
   }
   return { blocks, cursor: y };
+}
+
+/** Whether a block overlaps the text beside a float (not counting a block that holds the float). */
+function besideOf(f: Float, b: Rect): boolean {
+  const holds = b[0] <= f.frame[0] + 1 && b[2] >= f.frame[2] - 1 && b[1] <= f.frame[1] + 1 && b[3] >= f.frame[3] - 1;
+  if (holds || b[1] >= f.bottom || b[3] <= f.top) return false;
+  return f.side === "left" ? b[2] > f.frame[2] && b[0] < f.column.x1 : b[0] < f.frame[0] && b[2] > f.column.x0;
 }
 
 export interface PlacedParagraph {
@@ -327,7 +354,7 @@ function layoutTable(band: { cols: Node[]; bounds: [number, number][]; bbox: Rec
   for (const b of band) {
     let rowBottom = y;
     const cells: Cell[] = [];
-    const cellCtx: FlowContext = { ...ctx, rowBaselines: [...(ctx.rowBaselines ?? []), ...sharedBaselines(b.cols)] };
+    const cellCtx: FlowContext = { ...ctx, rowBaselines: [...(ctx.rowBaselines ?? []), ...sharedBaselines(b.cols)], floatCandidates: undefined };
     b.cols.forEach((col, i) => {
       const cc: Container = { x0: xs[i]!, x1: xs[i + 1]! };
       const r = layoutFlow(nodeItems(col), cc, y, cellCtx);
@@ -416,7 +443,7 @@ function cellContent(region: CellRegion, rowTop: number, ctx: FlowContext): { bl
   const cc: Container = { x0: x0 + pad, x1: x1 - pad };
   if (region.lines.length === 0) return { blocks: [], cursor: rowTop, margins };
   // Lay out as if the cell top were at the PDF cell top, then shift to the Word row top.
-  const r = layoutFlow(region.lines.map((line) => ({ kind: "line" as const, line, bbox: line.bbox })), cc, y0, ctx);
+  const r = layoutFlow(region.lines.map((line) => ({ kind: "line" as const, line, bbox: line.bbox })), cc, y0, { ...ctx, floatCandidates: undefined });
   if (region.align) {
     // The column lines up on the right (numbers) or centre: say so instead of indenting.
     const textRight = Math.max(...region.lines.map((l) => l.bbox[2]));

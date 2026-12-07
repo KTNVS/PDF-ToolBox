@@ -224,6 +224,10 @@ export type Placement =
       /** Painting order among anchored drawings. */
       z: number;
       wrap: "none" | "square" | "topAndBottom";
+      /** Square wrapping: the side the text may take ("both" when unset). */
+      wrapSide?: "both" | "left" | "right";
+      /** Square wrapping: the gap kept between the frame and the text on each side. */
+      wrapDist?: { top: number; bottom: number; left: number; right: number };
     };
 
 export interface PictureDrawing {
@@ -288,6 +292,8 @@ export interface TextBoxDrawing {
   fill: string | null;
   border: Border | null;
   placement: Placement;
+  /** Text wraps at the box's width (a boxed aside); otherwise each paragraph is one line. */
+  wrap?: boolean;
 }
 
 export interface GroupDrawing {

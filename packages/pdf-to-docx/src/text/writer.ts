@@ -59,6 +59,8 @@ export function writeText(doc: WordDocument): string {
         if (t) parts.push({ text: t, list: false });
         continue;
       }
+      // A boxed aside the text wraps around (a text box anchored here) reads before it.
+      for (const i of b.inlines) if (i.type === "drawing" && i.drawing.kind === "textbox" && i.drawing.wrap) add(i.drawing.blocks);
       const item = numbering.next(b);
       const t = text(b);
       if (!t) continue;

@@ -6,6 +6,7 @@ import { charsToInlines, isRtlText, logicalOrder, styleOf, SYMBOL_PUA, type RunO
 import { addSpacing, fitLineBreaks } from "./fit.ts";
 import { isMathChar, mathFromChars } from "./math.ts";
 import { boxTop } from "./vertical.ts";
+import { besideFloat, type Float, type FloatCandidate } from "./floats.ts";
 import { romanValue } from "./lists.ts";
 
 export interface Container {
@@ -40,6 +41,22 @@ export interface FlowContext {
   pageLevel?: boolean;
   /** Top and bottom of the page's text area (page level only). */
   pageArea?: [number, number];
+  /**
+   * Frames on the page that may be floats, looked for in the main flow and newspaper columns (not
+   * in table cells). Those found go in `floatsFound`, and the lines beside them are laid out as if
+   * they weren't there.
+   */
+  floatCandidates?: FloatCandidate[];
+  floatsFound?: Map<FloatCandidate, Float>;
+  /**
+   * Candidates found with something Word can't wrap around them beside them (a table, columns,
+   * text laid out before they were found, a list or indented text beside a left float).
+   */
+  floatClash?: Set<FloatCandidate>;
+  /** Blocks laid out so far on the page, with their column. */
+  flowBoxes?: { box: [number, number, number, number]; c: Container }[];
+  /** The column each main-flow paragraph was laid out in. */
+  paraColumn?: Map<Paragraph, Container>;
   /** PDF top of each main-flow paragraph's first line, for anchoring drawings near it. */
   tops?: Map<Paragraph, number>;
   /** Baselines shared by lines in side-by-side columns: each such line is a row of its own. */
@@ -100,9 +117,10 @@ function sameRightEdge(a: Line, b: Line): boolean {
 }
 /** That edge: a line without overhang marks it. */
 const edgeOf = (a: Line, b: Line) => (overhang(a) && !overhang(b) ? right(b) : overhang(b) && !overhang(a) ? right(a) : Math.min(right(a), right(b)));
+/** A line beside a float ends where it would without the float (see `besideFloat`). */
 const right = (l: Line) => {
   const t = trimmed(l);
-  return t[t.length - 1]?.x1 ?? l.bbox[2];
+  return (t[t.length - 1]?.x1 ?? l.bbox[2]) + (besideFloat(l)?.reach ?? 0);
 };
 
 /** Width of the first word of a line (for the "would it have fit" paragraph-break test). */
@@ -644,6 +662,13 @@ export function buildParagraph(lines: Line[], c: Container, cursor: number, ctx:
     }
   }
   if (p.indentLeft < 0) p.indentLeft = 0;
+  // Word starts every line beside a left float at the float's edge, taking up the paragraph's own
+  // left indent there (LibreOffice adds it), and sets a list item's lines beside a right float
+  // outside its hanging indent: a list or indented text beside a float isn't wrapped.
+  for (const l of lines) {
+    const f = besideFloat(l);
+    if (f && (marker || p.indentLeft > 1.5 || p.firstLine < -1)) ctx.floatClash?.add(f.float.key as FloatCandidate);
+  }
 
   // Vertical placement. Maths taller than a line makes Word grow that line ("at least" spacing).
   const tallTop = (l: Line) => Math.min(Infinity, ...l.chars.filter((ch) => ch.math).map((ch) => ch.y0));
@@ -759,6 +784,15 @@ export function buildParagraph(lines: Line[], c: Container, cursor: number, ctx:
       spacing,
       firstWidth: marker ? full : full - p.firstLine,
       restWidth: full,
+      // Lines beside a float. Word starts them at a left float's edge, which takes up the
+      // paragraph's indent (a positive first-line indent still counts from the edge); a right
+      // float's edge ends them, the right indent then not counting.
+      narrow: lines.map((l, li) => {
+        const f = besideFloat(l);
+        if (!f) return null;
+        if (f.side === "left") return { shift: Math.max(0, f.edge - (c.x0 + p.indentLeft + (li === 0 ? Math.min(0, p.firstLine) : 0))), cut: -Infinity };
+        return { shift: 0, cut: Math.max(0, c.x1 - p.indentRight - f.edge) };
+      }),
       // Slides (no squeezing): PowerPoint and Impress set some fonts up to 0.6% wider or narrower
       // than their advances (Impress sets Arial at 28 pt 0.24% narrower). Lines must break the
       // same either way.

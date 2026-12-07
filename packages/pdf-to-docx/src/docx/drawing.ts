@@ -94,7 +94,7 @@ function textBoxXml(box: TextBoxDrawing, inGroup: boolean, ctx: PartContext, d: 
     '<wps:cNvSpPr txBox="1"/>' +
     `<wps:spPr>${xfrm(box.x - ox, box.y - oy, box.width, box.height, box.rotation)}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>${fill}${line}</wps:spPr>` +
     `<wps:txbx><w:txbxContent>${content}</w:txbxContent></wps:txbx>` +
-    `<wps:bodyPr rot="0" vert="${box.vertical}" wrap="none" lIns="0" tIns="0" rIns="0" bIns="0" anchor="t" anchorCtr="0" upright="1"><a:noAutofit/></wps:bodyPr>` +
+    `<wps:bodyPr rot="0" vert="${box.vertical}" wrap="${box.wrap ? "square" : "none"}" lIns="0" tIns="0" rIns="0" bIns="0" anchor="t" anchorCtr="0" upright="1"><a:noAutofit/></wps:bodyPr>` +
     "</wps:wsp>"
   );
 }
@@ -150,9 +150,13 @@ function frame(placement: Placement, width: number, height: number, name: string
       "</wp:inline></w:drawing>"
     );
   }
-  const wrap = placement.wrap === "square" ? '<wp:wrapSquare wrapText="bothSides"/>' : placement.wrap === "topAndBottom" ? "<wp:wrapTopAndBottom/>" : "<wp:wrapNone/>";
+  const side = placement.wrapSide === "left" ? "left" : placement.wrapSide === "right" ? "right" : "bothSides";
+  const wrap = placement.wrap === "square" ? `<wp:wrapSquare wrapText="${side}"/>` : placement.wrap === "topAndBottom" ? "<wp:wrapTopAndBottom/>" : "<wp:wrapNone/>";
+  // Distances from the text (unsigned EMU).
+  const dist = (v: number | undefined) => Math.max(0, emu(v ?? 0));
+  const wd = placement.wrapDist;
   return (
-    `<w:drawing><wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="${Math.max(1, Math.round(placement.z))}" behindDoc="${placement.behindText ? 1 : 0}" locked="0" layoutInCell="1" allowOverlap="1">` +
+    `<w:drawing><wp:anchor distT="${dist(wd?.top)}" distB="${dist(wd?.bottom)}" distL="${dist(wd?.left)}" distR="${dist(wd?.right)}" simplePos="0" relativeHeight="${Math.max(1, Math.round(placement.z))}" behindDoc="${placement.behindText ? 1 : 0}" locked="0" layoutInCell="1" allowOverlap="1">` +
     '<wp:simplePos x="0" y="0"/>' +
     `<wp:positionH relativeFrom="page"><wp:posOffset>${emu(placement.x)}</wp:posOffset></wp:positionH>` +
     `<wp:positionV relativeFrom="${placement.yFrom ?? "page"}"><wp:posOffset>${emu(placement.y)}</wp:posOffset></wp:positionV>` +

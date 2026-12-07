@@ -1,10 +1,11 @@
-import type { Block, Border, Drawing, Footnote, HeaderFooter, Inline, Paragraph, ParagraphStyleDef, Section, WordDocument } from "../doc.ts";
+import type { Block, Border, Drawing, Footnote, HeaderFooter, Inline, Paragraph, ParagraphStyleDef, Section, TextBoxDrawing, WordDocument } from "../doc.ts";
 import type { PdfSource } from "../extract/document.ts";
 import type { MuPdf } from "../extract/mupdfLoader.ts";
 import type { FontInfo, Fragment, GraphicItem, OutlineEntry, PageModel, PathItem, Rect } from "../model.ts";
 import { applyDecorations, applyLinks, vectorBullets } from "./decorations.ts";
 import { buildFigures, mergeDotRuns, textBoxForRotated, type FigureContext, type PlacedDrawing } from "./figures.ts";
-import { layoutFlow, type FlowItem } from "./flow.ts";
+import { borderOf, layoutFlow, type FlowItem } from "./flow.ts";
+import type { Float, FloatCandidate } from "./floats.ts";
 import { mapFont, Metrics, wordSize } from "./fonts.ts";
 import { area, intersect, median, overlapArea } from "./geom.ts";
 import { classify, dedupe, type Rule } from "./graphics.ts";
@@ -516,13 +517,105 @@ export function layoutDocument(mupdf: MuPdf, src: PdfSource, indices: number[], 
       if ((dr.kind === "picture" || dr.kind === "group") && !rotated && !sideText && !sideTable && !others && fits && w > 0 && h > 0) inline.push({ ...d, bbox: frame });
       else anchored.push(d);
     }
-    const items: FlowItem[] = [
-      ...a.lines.map((line) => ({ kind: "line" as const, line, bbox: line.bbox })),
-      ...a.tables.map((table) => ({ kind: "table" as const, table, bbox: table.bbox })),
-      ...inline.map((d) => ({ kind: "figure" as const, drawing: d.drawing, bbox: d.bbox })),
-    ];
-    const tops = new Map<Paragraph, number>();
-    const { blocks, cursor } = layoutFlow(items, c, m.top, { ...flowCtx, pageLevel: true, tops, pageArea: [m.top, H - m.bottom] });
+    // Floats: pictures and boxed asides with text beside them on one side, which Word wraps around
+    // them (see floats.ts). They are found while the flow is laid out, column by column; a boxed
+    // aside found to be one becomes a text box and leaves the flow.
+    interface Cand extends FloatCandidate {
+      drawing: PlacedDrawing;
+      table: TableRegion | null;
+    }
+    const cands: Cand[] = [];
+    const rectsBut = (skip: unknown) => [...a.drawings.filter((o) => o !== skip).map((o) => o.bbox), ...a.tables.filter((t) => t !== skip).map((t) => t.bbox)];
+    for (const d of anchored) {
+      const dr = d.drawing;
+      if (!((dr.kind === "picture" && dr.rotation === 0) || dr.kind === "group")) continue;
+      cands.push({ frame: [d.origin[0], d.origin[1], d.origin[0] + dr.width, d.origin[1] + dr.height], others: rectsBut(d), drawing: d, table: null });
+    }
+    for (const t of a.tables) {
+      const cell = t.cells[0];
+      if (t.cells.length !== 1 || !cell || cell.lines.length === 0 || !(cell.fill || cell.top || cell.bottom || cell.left || cell.right)) continue;
+      const inner = layoutFlow(
+        cell.lines.map((line) => ({ kind: "line" as const, line, bbox: line.bbox })),
+        { x0: t.bbox[0], x1: t.bbox[2] },
+        t.bbox[1],
+        flowCtx,
+      );
+      const paras = inner.blocks.filter((b): b is Paragraph => b.type === "p");
+      if (paras.length !== inner.blocks.length) continue;
+      const edges = [cell.top, cell.right, cell.bottom, cell.left];
+      const e0 = edges[0];
+      const border = e0 && edges.every((e) => e && e.width === e0.width && e.color === e0.color && e.dashed === e0.dashed) ? (borderOf(e0) ?? null) : null;
+      const box: TextBoxDrawing = {
+        kind: "textbox",
+        x: t.bbox[0],
+        y: t.bbox[1],
+        width: t.bbox[2] - t.bbox[0],
+        height: t.bbox[3] - t.bbox[1],
+        rotation: 0,
+        blocks: paras,
+        vertical: "horz",
+        fill: cell.fill,
+        border,
+        placement: { kind: "inline" },
+        wrap: true,
+      };
+      cands.push({ frame: t.bbox, others: rectsBut(t), drawing: { drawing: box, origin: [t.bbox[0], t.bbox[1]], bbox: t.bbox, z: 0 }, table: t });
+    }
+    let tops = new Map<Paragraph, number>();
+    let paraColumn = new Map<Paragraph, { x0: number; x1: number }>();
+    let found = new Map<FloatCandidate, Float>();
+    const dropped = new Set<Cand>();
+    const flowPage = () => {
+      const live = cands.filter((k) => !dropped.has(k));
+      const asides = new Set(live.map((k) => k.table));
+      const items: FlowItem[] = [
+        ...a.lines.map((line) => ({ kind: "line" as const, line, bbox: line.bbox })),
+        ...a.tables.filter((t) => !asides.has(t)).map((table) => ({ kind: "table" as const, table, bbox: table.bbox })),
+        ...inline.map((d) => ({ kind: "figure" as const, drawing: d.drawing, bbox: d.bbox })),
+      ];
+      tops = new Map();
+      paraColumn = new Map();
+      found = new Map();
+      const floatClash = new Set<FloatCandidate>();
+      const ctx = live.length ? { floatCandidates: live, floatsFound: found, floatClash, flowBoxes: [], paraColumn } : {};
+      return { ...layoutFlow(items, c, m.top, { ...flowCtx, pageLevel: true, tops, pageArea: [m.top, H - m.bottom], ...ctx }), floatClash };
+    };
+    // Lay the page out again without the candidates that clashed, and with the boxed asides that
+    // weren't floats back in the flow (and without the lists the last try made).
+    const listCount = flowCtx.lists.length;
+    let flowed = flowPage();
+    for (;;) {
+      const out = cands.filter((k) => !dropped.has(k) && (flowed.floatClash.has(k) || (k.table !== null && !found.has(k))));
+      if (out.length === 0) break;
+      for (const k of out) dropped.add(k);
+      flowCtx.lists.length = listCount;
+      flowed = flowPage();
+    }
+    const { blocks, cursor } = flowed;
+    // Word counts a paragraph's space before as part of its first line when it wraps text around
+    // a float (LibreOffice doesn't): a paragraph starting under a float whose space before reaches
+    // up beside it would have its first line pushed aside. That space goes after the paragraph
+    // above instead.
+    if (found.size > 0) {
+      const flows = [blocks, ...blocks.flatMap((b) => (b.type === "table" && b.asColumns ? b.rows[0]!.cells.map((cell) => cell.blocks) : []))];
+      for (const list of flows) {
+        for (let i = 1; i < list.length; i++) {
+          const p = list[i]!;
+          const prev = list[i - 1]!;
+          const t = p.type === "p" ? tops.get(p) : undefined;
+          if (p.type !== "p" || prev.type !== "p" || t === undefined || p.spaceBefore <= 0) continue;
+          const col = paraColumn.get(p);
+          const under = [...found.values()].some((f) => {
+            if (col && (f.frame[0] < col.x0 - 2 || f.frame[2] > col.x1 + 2)) return false;
+            const bottom = f.frame[3] + f.dist.bottom;
+            return t >= bottom - 0.5 && t - p.spaceBefore < bottom && t > f.frame[1];
+          });
+          if (!under) continue;
+          prev.spaceAfter += p.spaceBefore;
+          p.spaceBefore = 0;
+        }
+      }
+    }
     // Footnotes take the foot of the page: text that runs down to them ran to the foot.
     const noteTop = Math.min(H - m.bottom, ...a.notes.flatMap((n) => n.lines.map((l) => l.bbox[1])));
     const out: PageOut = {
@@ -599,7 +692,34 @@ export function layoutDocument(mupdf: MuPdf, src: PdfSource, indices: number[], 
     // becomes an empty line that holds the figure, so they move together. The same goes for any
     // drawing inside that space, such as the top rule of a boxed algorithm.
     let topFigure = false;
+    const floatDrawings = new Set<PlacedDrawing>();
+    for (const k of cands) {
+      const f = found.get(k);
+      if (!f || dropped.has(k)) continue;
+      const d = k.drawing;
+      floatDrawings.add(d);
+      // Over no text, and wrapped: the text beside it keeps clear of it on the side it sits.
+      if (k.table) d.z = Math.max(0, ...a.drawings.map((o) => o.z)) + 1;
+      // Held by the nearest paragraph above it in its own column (a float in a newspaper column).
+      const own = candidates.filter((p) => {
+        const pc = paraColumn.get(p);
+        return !pc || (pc.x0 - 2 <= f.frame[0] && f.frame[2] <= pc.x1 + 2);
+      });
+      let at: Paragraph | null = null;
+      for (const p of own) if (tops.get(p)! <= d.origin[1] + 0.5) at = p;
+      const drawing = d.drawing;
+      const wrap = { wrap: "square" as const, wrapSide: f.side === "left" ? ("right" as const) : ("left" as const), wrapDist: f.dist };
+      if (at) {
+        drawing.placement = { kind: "anchor", x: d.origin[0], y: d.origin[1] - (tops.get(at)! - at.spaceBefore), yFrom: "paragraph", behindText: false, z: zBase + d.z, ...wrap };
+        at.inlines.unshift({ type: "drawing", drawing });
+      } else {
+        if (place(d, false) && (d.bbox[3] - d.bbox[1] > 3 * bodyLine || d.bbox[1] > m.top + 1)) topFigure = true;
+        const pl = drawing.placement;
+        if (pl.kind === "anchor") drawing.placement = { ...pl, ...wrap };
+      }
+    }
     for (const d of anchored) {
+      if (floatDrawings.has(d)) continue;
       const overText = flowRects.some((r) => overlapArea(r, d.bbox) > area(r) * 0.3 && area(intersect(r, d.bbox)) > 0);
       if (place(d, overText && area(d.bbox) > 0) && (d.bbox[3] - d.bbox[1] > 3 * bodyLine || d.bbox[1] > m.top + 1)) topFigure = true;
     }

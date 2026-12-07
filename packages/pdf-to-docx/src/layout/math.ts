@@ -72,10 +72,22 @@ function accentChar(c: StyledChar): string | null {
   return null;
 }
 
-/** A glyph that is a radical sign: √, or a blank-mapped glyph of a TeX symbol font drawn tall. */
+/**
+ * A glyph that is a radical sign: √, or a blank-mapped glyph of a TeX symbol font drawn tall (not
+ * a space mupdf put in a gap after such a glyph, which takes its box).
+ */
 function isRadical(c: StyledChar): boolean {
   if (c.c === "√") return true;
-  return (c.font.tex === "sy" || c.font.tex === "ex") && c.c === " " && c.y1 - c.y0 > c.size * 0.9;
+  return (c.font.tex === "sy" || c.font.tex === "ex") && c.c === " " && !c.gap && c.y1 - c.y0 > c.size * 0.9;
+}
+
+/**
+ * Whether a bar starts where a radical sign ends (or inside its right half), at the sign's height.
+ * A fraction bar over a radical starts at the sign's left edge instead.
+ */
+function meetsSign(i: Item, rule: MathRule): boolean {
+  const c = i.char!;
+  return (Math.abs(i.x1 - rule.x0) <= 1.6 || (rule.x0 > cx(i) && rule.x0 - i.x0 < 1.1 * i.size)) && rule.y >= c.y0 - 2 && rule.y <= c.y1 + 1;
 }
 
 function itemOf(c: StyledChar, line: Line): Item {
@@ -114,7 +126,7 @@ function exclusiveRows(
   from: number,
   to: number,
   nearestFirst: "up" | "down",
-  taken: (c: StyledChar) => boolean = () => false,
+  taken: (c: StyledChar, row: Item[]) => boolean = () => false,
 ): Item[] {
   const inRange = items.filter((i) => !i.consumed && cx(i) >= x0 - 0.6 && cx(i) <= x1 + 0.6 && i.baseline > Math.min(from, to) && i.baseline < Math.max(from, to));
   if (inRange.length === 0) return [];
@@ -126,17 +138,31 @@ function exclusiveRows(
   }
   rows.sort((a, b) => (nearestFirst === "up" ? b[0]!.baseline - a[0]!.baseline : a[0]!.baseline - b[0]!.baseline));
   const out: Item[] = [];
+  // The rows of a numerator or denominator touch: a row clear of them is the line before or after.
+  let reach: number | null = null;
   for (const row of rows) {
     const b = row[0]!.baseline;
     const s = Math.max(...row.map((i) => i.size));
+    const top = Math.min(...row.map((i) => i.top));
+    const bottom = Math.max(...row.map((i) => i.bottom));
+    if (reach !== null && (nearestFirst === "up" ? bottom < reach - 0.3 * s : top > reach + 0.3 * s)) break;
     // Any other ink on this baseline next to the bar means the row is running text, not ours
-    // (a big operator's origin isn't a baseline: it hangs from it; ink already in a structure,
-    // such as a neighbouring fraction, is maths).
+    // (a big operator's origin isn't a baseline: it hangs from it; ink already in a structure, or
+    // that belongs to one, such as a neighbouring fraction, is maths).
     const intruder = all.some(
-      (c) => c.c.trim() && !hangs(c) && !taken(c) && !row.some((i) => i.char === c) && Math.abs(c.oy - b) < 0.15 * s && cx(c) < x1 + 3 * s && cx(c) > x0 - 3 * s && (cx(c) < x0 - 0.6 || cx(c) > x1 + 0.6),
+      (c) =>
+        c.c.trim() && !hangs(c) && !row.some((i) => i.char === c) && Math.abs(c.oy - b) < 0.15 * s && cx(c) < x1 + 3 * s && cx(c) > x0 - 3 * s && (cx(c) < x0 - 0.6 || cx(c) > x1 + 0.6) && !taken(c, row),
     );
     if (intruder) break;
     out.push(...row);
+    reach = nearestFirst === "up" ? Math.min(reach ?? top, top) : Math.max(reach ?? bottom, bottom);
+  }
+  // Big operators and delimiters hang from their origin, with no baseline of their own: they
+  // belong to the rows whose baseline runs through them, on this side of the bar ((∑ₖ gₖ)²/T).
+  const side = (i: Item) => (nearestFirst === "up" ? i.char!.oy < Math.max(from, to) : i.char!.oy > Math.min(from, to) - 0.5 * i.size);
+  for (const i of items) {
+    if (i.consumed || !i.char || !Number.isNaN(i.baseline) || cx(i) < x0 - 0.6 || cx(i) > x1 + 0.6 || !side(i)) continue;
+    if (out.some((r) => r.baseline > i.char!.oy - 0.2 * i.size && r.baseline < i.char!.oy + 1.25 * i.size)) out.push(i);
   }
   return out;
 }
@@ -190,10 +216,70 @@ export function buildMath(lines: Line[], rules: MathRule[]): MathPass {
 
   // 2. Radicals and fractions, shortest bars first so inner structures are built before outer ones.
   // A fraction whose rows were refused for ink beside them is tried again once the others are
-  // built: two fractions side by side share baselines (R(T)/T = O(1/√T)).
+  // built: two fractions side by side share baselines (R(T)/T = O(1/√T)), and ink already in a
+  // structure is maths, not running text.
   const itemOf_ = new Map<StyledChar, Item>();
   for (const i of items) if (i.char) itemOf_.set(i.char, i);
-  let taken: (c: StyledChar) => boolean = () => false;
+  const taken = (c: StyledChar) => !!itemOf_.get(c)?.consumed;
+  // Ink that belongs to another structure isn't running text beside a bar, even before that
+  // structure is built, when that structure sits beside the bar on the same line: what lies over
+  // or under another bar at its height (fractions side by side, a radicand in one), and the limits
+  // of a big operator the bar's line runs through. Structures on other lines still count: a row
+  // they share with ours is another line of the display.
+  const ops = items.filter((i) => i.char && NARY.includes(i.char.c) && (i.char.font.tex === "ex" || i.char.font.tex === "sy"));
+  const apart = (a: { x0: number; x1: number }, b: { x0: number; x1: number }) => a.x0 >= b.x1 - 0.6 || a.x1 <= b.x0 + 0.6;
+  // A script of the bar's own line isn't running text either, though it may share a baseline with
+  // a numerator's subscript (θ* beside β₁ᵗ over a bar): a larger glyph at about the bar's height
+  // ends just before the run of glyphs it is part of (the 1 of α_{t−1}), maybe through scripts of
+  // scripts (the n of ∫ over ℝⁿ). Unless that run is the row's own continuation. Scripts of the
+  // next line of text still count (t^{−½} under γ = β²/√β).
+  const beside = (c: StyledChar, dir: -1 | 1) =>
+    allChars.find(
+      (p) =>
+        p !== c && p.c.trim() && Math.abs(p.size - c.size) < 0.3 && Math.abs(p.oy - c.oy) < 0.1 * c.size &&
+        (dir < 0 ? p.x1 > c.x0 - 0.3 * c.size && p.x1 < c.x0 + 0.5 : p.x0 < c.x1 + 0.3 * c.size && p.x0 > c.x1 - 0.5),
+    );
+  const runOf = (c: StyledChar): StyledChar[] => {
+    const run = [c];
+    for (const dir of [-1, 1] as const) {
+      let cur = c;
+      for (let n = 0; n < 30; n++) {
+        const next = beside(cur, dir);
+        if (!next || run.includes(next)) break;
+        run.push(next);
+        cur = next;
+      }
+    }
+    return run;
+  };
+  /** The larger glyph a run of glyphs is a script of: it ends just before it, at another height. */
+  const baseOf = (run: StyledChar[]) => {
+    const first = run.reduce((a, b) => (b.x0 < a.x0 ? b : a));
+    return allChars.find(
+      (p) =>
+        p.c.trim() && first.size < 0.85 * p.size && p.x1 > first.x0 - 0.3 * p.size && p.x1 < first.x0 + 0.5 &&
+        (hangs(p) ? first.oy > p.oy - 0.5 * p.size && first.oy < p.oy + 2.5 * p.size : Math.abs(p.oy - first.oy) > 0.1 * p.size && Math.abs(p.oy - first.oy) < 0.6 * p.size),
+    );
+  };
+  const onLine = (p: StyledChar, y: number) => (hangs(p) ? y > p.oy - 0.2 * p.size && y < p.oy + 1.5 * p.size : Math.abs(p.oy - y) < 0.75 * p.size);
+  const script = (c: StyledChar, row: Item[], rule: MathRule) => {
+    let run = runOf(c);
+    if (run.some((r) => row.some((i) => i.char === r))) return false;
+    for (let k = 0; k < 4; k++) {
+      const base = baseOf(run);
+      if (!base) return false;
+      if (onLine(base, rule.y)) return true;
+      run = runOf(base);
+    }
+    return false;
+  };
+  const elsewhere = (c: StyledChar, rule: MathRule, s: number) =>
+    rules.some((r) => r !== rule && Math.abs(r.y - rule.y) < 0.5 * s && apart(r, rule) && cx(c) >= r.x0 - 0.6 && cx(c) <= r.x1 + 0.6 && Math.abs(c.oy - r.y) < 2.6 * c.size) ||
+    ops.some(
+      (op) =>
+        c.size < op.size && apart(op, rule) && rule.y > op.char!.oy && rule.y < op.char!.oy + 1.5 * op.size &&
+        cx(c) >= op.x0 - 0.3 * op.size && cx(c) <= op.x1 + 0.3 * op.size && c.oy > op.char!.oy - 1.6 * op.size && c.oy < op.char!.oy + 3 * op.size,
+    );
   const retry: MathRule[] = [];
   const bars = [...rules].sort((a, b) => a.x1 - a.x0 - (b.x1 - b.x0));
   for (let pass = 0; pass < 2; pass++) {
@@ -201,24 +287,26 @@ export function buildMath(lines: Line[], rules: MathRule[]): MathPass {
       const pool = live();
       const len = rule.x1 - rule.x0;
       // The radical sign whose right edge meets the bar (blank glyphs next to it stay as spaces).
+      // Its overbar is the highest bar meeting it: a fraction at the start of the radicand
+      // (√(g²/t)) meets it too, lower down.
       const signs = pool
-        .filter(
-          (i) =>
-            i.char &&
-            isRadical(i.char) &&
-            (Math.abs(i.x1 - rule.x0) <= 1.6 || (rule.x0 > i.x0 && rule.x0 - i.x0 < 1.1 * i.size)) &&
-            rule.y >= i.char.y0 - 2 &&
-            rule.y <= i.char.y1 + 1,
-        )
+        .filter((i) => i.char && isRadical(i.char) && meetsSign(i, rule) && !rules.some((r) => r !== rule && r.y < rule.y - 0.5 && meetsSign(i, r)))
         .sort((a, b) => Math.abs(a.x1 - rule.x0) - Math.abs(b.x1 - rule.x0));
       const rad = signs[0];
       if (rad) {
         const s = rad.size;
         // The radicand sits right under the bar: its tops are just below it (text further down isn't).
-        const inside = pool.filter((i) => i !== rad && cx(i) >= rule.x0 - 0.5 && cx(i) <= rule.x1 + 0.5 && i.top >= rule.y - 0.3 * s && i.top <= rule.y + 0.75 * s);
+        const within = (i: Item) => i !== rad && cx(i) >= rule.x0 - 0.5 && cx(i) <= rule.x1 + 0.5;
+        const inside = pool.filter((i) => within(i) && i.top >= rule.y - 0.3 * s && i.top <= rule.y + 0.75 * s);
+        // So do the subscripts and lower limits hanging below its main row (β₂, ∑ⱼ₌₁): their tops
+        // are above its baseline.
+        const radicandBase = mainBaseline(inside);
+        if (!Number.isNaN(radicandBase)) inside.push(...pool.filter((i) => within(i) && !inside.includes(i) && i.top > rule.y + 0.75 * s && i.top < radicandBase + 0.1 * s));
         if (inside.length > 0) {
-          const deg = pool.filter((i) => i !== rad && !inside.includes(i) && i.size < rad.size * 0.85 && cx(i) >= rad.x0 - 1 && cx(i) <= rad.x1 && i.baseline < rule.y + 0.6 * s && i.baseline > rule.y - 1.2 * s);
-          const radicandBase = mainBaseline(inside);
+          // An index sits in the crook of the sign, its baseline well below the overbar (TeX
+          // raises it to 60% of the sign). Small type above the bar beside the sign belongs to the
+          // line above: β₁ over √(1−β₂), the 10 of a ¹⁄₁₀ in the line of text before.
+          const deg = pool.filter((i) => i !== rad && !inside.includes(i) && i.size < rad.size * 0.85 && cx(i) >= rad.x0 - 1 && cx(i) <= rad.x1 && i.baseline < rule.y + 0.6 * s && i.baseline > rule.y);
           const node: MathNode = { k: "rad", deg: deg.length ? parseRow(deg) : null, e: parseRow(inside) };
           composites.push(composite(node, [rad, ...inside, ...deg], radicandBase, rad.size, [{ x0: rule.x0, x1: rule.x1, top: rule.y - 0.5, bottom: rule.y }]));
           for (const src of rule.sources) usedRules.add(src);
@@ -227,8 +315,9 @@ export function buildMath(lines: Line[], rules: MathRule[]): MathPass {
       }
       // A fraction bar has its numerator just above and denominator just below, both within its width.
       const s = Math.max(5, ...pool.filter((i) => cx(i) >= rule.x0 && cx(i) <= rule.x1 && Math.abs(i.baseline - rule.y) < 30).map((i) => i.size));
-      const num = exclusiveRows(pool, allChars, rule.x0, rule.x1, rule.y - 2.6 * s, rule.y - 0.06 * s, "up", taken);
-      const den = exclusiveRows(pool, allChars, rule.x0, rule.x1, rule.y + 0.4 * s, rule.y + 2.6 * s, "down", taken);
+      const inStructure = (c: StyledChar, row: Item[]) => taken(c) || elsewhere(c, rule, s) || script(c, row, rule);
+      const num = exclusiveRows(pool, allChars, rule.x0, rule.x1, rule.y - 2.6 * s, rule.y - 0.06 * s, "up", inStructure);
+      const den = exclusiveRows(pool, allChars, rule.x0, rule.x1, rule.y + 0.3 * s, rule.y + 2.6 * s, "down", inStructure);
       if (num.length === 0 || den.length === 0) {
         if (pass === 0) retry.push(rule);
         continue;
@@ -245,11 +334,18 @@ export function buildMath(lines: Line[], rules: MathRule[]): MathPass {
       const mathy = [...num, ...den].some((i) => i.node || (i.char && (isMathKind(i.char.font.tex) || /\d/.test(i.char.c))));
       if (!mathy) continue;
       const size = Math.max(...[...num, ...den].map((i) => i.size));
-      // Main-line baseline sits a quarter em below the bar (the maths axis).
-      composites.push(composite({ k: "f", num: parseRow(num), den: parseRow(den) }, [...num, ...den], rule.y + 0.25 * Math.max(size, s), Math.max(size, s), [{ x0: rule.x0, x1: rule.x1, top: rule.y, bottom: rule.y }]));
+      // Main-line baseline sits a quarter em below the bar (the maths axis), at the size of the
+      // glyphs beside it on that line: a fraction in an exponent is script-sized (ϵ^{−½}), one in
+      // running text text-sized. Without neighbours, the size of the type around it.
+      const parts = new Set([...num, ...den].map((i) => i.char));
+      const sizes = allChars
+        .filter((c) => c.c.trim() && !hangs(c) && !parts.has(c) && c.size >= size - 0.3 && (c.x1 <= rule.x0 + 0.6 || c.x0 >= rule.x1 - 0.6) && c.x1 > rule.x0 - 2 * c.size && c.x0 < rule.x1 + 2 * c.size)
+        .filter((c) => Math.abs(c.oy - (rule.y + 0.25 * c.size)) < 0.2 * c.size)
+        .map((c) => c.size);
+      const fs = sizes.length ? Math.max(...sizes) : Math.max(size, s);
+      composites.push(composite({ k: "f", num: parseRow(num), den: parseRow(den) }, [...num, ...den], rule.y + 0.25 * fs, fs, [{ x0: rule.x0, x1: rule.x1, top: rule.y, bottom: rule.y }]));
       for (const src of rule.sources) usedRules.add(src);
     }
-    taken = (c) => !!itemOf_.get(c)?.consumed;
   }
 
   // 3. Big operators with limits above and below.
@@ -272,9 +368,19 @@ export function buildMath(lines: Line[], rules: MathRule[]): MathPass {
       }
       rows.sort((a, b) => Math.abs(a[0]!.baseline - y) - Math.abs(b[0]!.baseline - y));
       for (const row of rows) {
-        const rx0 = Math.min(...row.map((i) => i.x0));
-        const rx1 = Math.max(...row.map((i) => i.x1));
-        if (Math.abs((rx0 + rx1) / 2 - cx(op)) < 0.25 * Math.max(rx1 - rx0, w) + 1 && rx0 > op.x0 - 2.5 * s) return row;
+        // Operators side by side have their limits on one baseline (∑ᵢ₌₁ ∑ₜ₌₁): each takes the
+        // piece centred on it.
+        const pieces: Item[][] = [];
+        for (const i of [...row].sort((a, b) => a.x0 - b.x0)) {
+          const last = pieces[pieces.length - 1];
+          if (last && i.x0 - Math.max(...last.map((p) => p.x1)) < 0.25 * s) last.push(i);
+          else pieces.push([i]);
+        }
+        for (const piece of pieces) {
+          const rx0 = Math.min(...piece.map((i) => i.x0));
+          const rx1 = Math.max(...piece.map((i) => i.x1));
+          if (Math.abs((rx0 + rx1) / 2 - cx(op)) < 0.25 * Math.max(rx1 - rx0, w) + 1 && rx0 > op.x0 - 2.5 * s) return piece;
+        }
       }
       return [];
     };
@@ -392,6 +498,11 @@ function joinMathLines(lines: Line[]): Line[] {
           if (h.baseline > top && h.baseline < bottom && gap < 1.2 * Math.max(l.size, h.size)) return true;
         }
         const scriptOnly = ink.every((c) => c.size < h.size * 0.85) && Math.abs(l.baseline - h.baseline) < 0.6 * h.size && l.bbox[0] < h.bbox[2] + 0.3 * h.size && l.bbox[2] > h.bbox[0] - 0.3 * h.size;
+        // The limit beside a big operator in a display hangs as low as the operator's foot (∫₀).
+        const limit = h.chars.some(
+          (g) => hangs(g) && NARY.includes(g.c) && ink.every((c) => c.size < 0.85 * g.size) && l.bbox[0] >= g.x0 - 0.5 && l.bbox[0] <= g.x1 + 0.6 * g.size && l.baseline > g.oy && l.baseline < g.oy + 2.6 * g.size,
+        );
+        if (limit) return true;
         const sameLine =
           Math.abs(l.baseline - h.baseline) < 0.25 * Math.min(l.size, h.size) &&
           Math.max(l.bbox[0] - h.bbox[2], h.bbox[0] - l.bbox[2]) < 0.9 * Math.max(l.size, h.size) &&
@@ -492,19 +603,21 @@ function parseRow(items: Item[]): MathNode[] {
 
 /** Groups operator operands, pairs stretchy delimiters and merges adjacent runs. */
 function finish(atoms: MathNode[]): MathNode[] {
-  // n-ary operators take what follows them, up to a relation.
+  // n-ary operators take what follows them, up to a relation; an operator in there takes the rest
+  // of that in turn (∑ᵢ ∑ₜ x).
   const out: MathNode[] = [];
   for (let i = 0; i < atoms.length; i++) {
     const a = atoms[i]!;
     out.push(a);
     if (a.k === "nary" && a.e.length === 0) {
+      const e: MathNode[] = [];
       while (i + 1 < atoms.length) {
         const n = atoms[i + 1]!;
         if (n.k === "r" && n.text.length === 1 && RELATIONS.includes(n.text)) break;
-        a.e.push(n);
+        e.push(n);
         i++;
       }
-      a.e = mergeRuns(a.e);
+      a.e = finish(e);
     }
   }
   return mergeRuns(out);
@@ -527,8 +640,12 @@ function mergeRuns(nodes: MathNode[]): MathNode[] {
 
 /** Builds the equation for a stretch of a line (inline maths) or a whole display line. */
 export function mathFromChars(chars: StyledChar[], baseline: number): MathNode[] {
+  // Structures sit on the line, except script-sized ones, which keep their own baseline (a
+  // fraction in an exponent: ϵ^{−½}).
+  const big = Math.max(0, ...chars.filter((c) => c.c.trim() || c.math).map((c) => c.size));
+  const base = (c: StyledChar) => (!c.math ? charBaseline(c) : c.size < 0.85 * big ? c.oy : baseline);
   const items: Item[] = chars
     .filter((c) => c.c.trim() || c.math)
-    .map((c) => ({ x0: c.x0, x1: c.x1, top: c.math ? c.y0 : charTop(c), bottom: c.math ? c.y1 : charBottom(c), baseline: c.math ? baseline : charBaseline(c), size: c.size, char: c, node: null, lines: new Set(), consumed: false }));
+    .map((c) => ({ x0: c.x0, x1: c.x1, top: c.math ? c.y0 : charTop(c), bottom: c.math ? c.y1 : charBottom(c), baseline: base(c), size: c.size, char: c, node: null, lines: new Set(), consumed: false }));
   return parseRow(items);
 }

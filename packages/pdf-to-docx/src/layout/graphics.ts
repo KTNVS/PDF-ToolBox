@@ -184,24 +184,32 @@ export function classify(items: GraphicItem[], pageRect: Rect): ClassifiedGraphi
   return { rules: mergeRules(rules), boxes, others, ignored };
 }
 
-/** Joins collinear rules that touch (tables are often drawn one cell border at a time). */
+/**
+ * Joins collinear rules that touch (tables are often drawn one cell border at a time). Rules a
+ * fraction of a point apart count as collinear, so they can come in any order along the line: two
+ * radical overbars at 436.51 are not part of a third at 436.43 further right.
+ */
 function mergeRules(rules: Rule[]): Rule[] {
-  const out: Rule[] = [];
-  const sorted = [...rules].sort((a, b) => (a.orient === b.orient ? a.pos - b.pos || a.from - b.from : a.orient < b.orient ? -1 : 1));
-  for (const r of sorted) {
-    const last = out[out.length - 1];
-    if (
-      last &&
-      last.orient === r.orient &&
-      Math.abs(last.pos - r.pos) < 0.6 &&
-      r.from <= last.to + 1 &&
-      Math.abs(last.thickness - r.thickness) < 0.3 &&
-      last.color === r.color &&
-      last.dashed === r.dashed
-    ) {
-      last.to = Math.max(last.to, r.to);
-      for (const s of r.sources) if (!last.sources.includes(s)) last.sources.push(s);
-    } else out.push({ ...r, sources: [...r.sources] });
+  let out: Rule[] = [...rules]
+    .sort((a, b) => (a.orient === b.orient ? a.pos - b.pos || a.from - b.from : a.orient < b.orient ? -1 : 1))
+    .map((r) => ({ ...r, sources: [...r.sources] }));
+  const joins = (a: Rule, b: Rule) =>
+    a.orient === b.orient && Math.abs(a.pos - b.pos) < 0.6 && b.from <= a.to + 1 && b.to >= a.from - 1 && Math.abs(a.thickness - b.thickness) < 0.3 && a.color === b.color && a.dashed === b.dashed;
+  for (let changed = true; changed; ) {
+    changed = false;
+    const next: Rule[] = [];
+    for (const r of out) {
+      const host = next.find((h) => joins(h, r));
+      if (!host) {
+        next.push(r);
+        continue;
+      }
+      host.from = Math.min(host.from, r.from);
+      host.to = Math.max(host.to, r.to);
+      for (const s of r.sources) if (!host.sources.includes(s)) host.sources.push(s);
+      changed = true;
+    }
+    out = next;
   }
   return out;
 }
